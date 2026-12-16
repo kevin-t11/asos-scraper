@@ -1,6 +1,5 @@
 """Shared UK request-start gate. Downloads proceed outside the scheduling lock."""
 
-import asyncio
 import logging
 import os
 import re
@@ -8,6 +7,7 @@ import time
 from collections import Counter, deque
 from contextlib import AsyncExitStack, asynccontextmanager, contextmanager
 from email.utils import parsedate_to_datetime
+from pathlib import Path
 from urllib.parse import urljoin, urlsplit
 
 from curl_cffi import CurlHttpVersion, CurlMOpt, CurlOpt
@@ -15,6 +15,7 @@ from curl_cffi.requests import AsyncSession
 from curl_cffi.requests.exceptions import RequestException
 
 from product_stream import request_document
+from rate_limit import RateLimiter, StartBlocked
 
 DENIAL_STATUSES = {401, 403, 429, 451}
 logger = logging.getLogger(__name__)
@@ -29,10 +30,6 @@ def retry_seconds(value):
             return max(0, parsedate_to_datetime(value).timestamp() - time.time())
         except (ValueError, OverflowError, TypeError):
             return 0
-
-
-class StartBlocked(RequestException):
-    """The shared scheduler refused a new upstream transfer."""
 
 
 class TransferPool:
@@ -116,19 +113,13 @@ class TransferPool:
 class Transport:
     """Schedule every upstream attempt, redirect and fallback on one shared clock."""
 
-    def __init__(self, session, fallback=None, *, rps=None):
+    def __init__(self, session, fallback=None, *, rps=None, database=":memory:"):
         self.fallback = fallback
         self.session = session
         self.pooled = isinstance(session, TransferPool)
         self.has_fallback = fallback is not None
         self.rps = int(os.getenv("ASOS_UK_RPS", "1")) if rps is None else rps
-        if type(self.rps) is not int or not 1 <= self.rps <= 20:
-            raise ValueError("ASOS_UK_RPS must be an integer between 1 and 20")
-        self.interval = 1 / self.rps
-        self.history = deque(maxlen=self.rps)
-        self.lock = asyncio.Lock()
-        self.next = time.monotonic()
-        self.retry_at = 0
+        self.limiter = RateLimiter(self.rps, database)
         self.stop = None
         self.first_restriction = None
         self.stats = Counter()
@@ -136,9 +127,10 @@ class Transport:
         self.stream_pages = os.getenv("ASOS_STREAM_PAGES", "1") == "1"
 
     def restrict(self, reason, event, response):
-        """Latch the first denial for the worker without retaining cookies or bodies."""
+        """Share the first denial across workers without retaining cookies or bodies."""
         if self.stop:
             return
+        self.limiter.pause(reason=reason)
         self.stop = reason
         self.first_restriction = {
             "reason": reason,
@@ -156,23 +148,6 @@ class Transport:
 
         logger.warning("Upstream requests paused %s", self.first_restriction)
         logger.debug("Recent upstream attempts %s", self.events)
-
-    async def start(self):
-        """Space starts evenly and enforce a rolling one-second limit."""
-        async with self.lock:
-            due = self.next
-            if len(self.history) == self.rps:
-                due = max(due, self.history[0] + 1.002)
-            while not self.stop and due > time.monotonic():
-                await asyncio.sleep(max(0, due - time.monotonic()))
-            if self.stop:
-                raise StartBlocked(self.stop)
-            if time.monotonic() < self.retry_at:
-                raise StartBlocked("Upstream Retry-After in effect")
-            t = time.monotonic()
-            self.history.append(t)
-            self.next = t + self.interval
-            return t
 
     async def get(
         self,
@@ -198,7 +173,7 @@ class Transport:
             else:
                 kind = resource if path.startswith("/api/") else "page"
             event = {
-                "monotonic": await self.start(),
+                "monotonic": await self.limiter.start(),
                 "resource": resource,
                 "kind": kind,
                 "fallback": use_fallback,
@@ -258,12 +233,12 @@ class Transport:
         return await session.get(url, **options)
 
     def check_access(self, r, event):
-        """Apply access restrictions and cooldowns to all sessions on this worker."""
+        """Apply access restrictions and cooldowns across all worker sessions."""
         if r.status_code in DENIAL_STATUSES:
             self.restrict(f"Access restriction HTTP {r.status_code}", event, r)
         if r.status_code in (429, 503) and r.headers.get("retry-after"):
             delay = retry_seconds(r.headers["retry-after"])
-            self.retry_at = max(self.retry_at, time.monotonic() + delay)
+            self.limiter.pause(seconds=delay)
         if r.status_code == 200 and (
             b"<title>Access Denied" in r.content[:4096] or "captcha" in r.url.lower()
         ):
@@ -324,7 +299,9 @@ async def open_transport():
         else:
             session = await open_session(primary)
         fallback = await open_session(backup) if backup else None
-        transport = Transport(session, fallback)
+        database = Path(__file__).with_name(".asos-rate.sqlite3")
+        transport = Transport(session, fallback, database=database)
+        stack.callback(transport.limiter.close)
         try:
             yield transport
         finally:
