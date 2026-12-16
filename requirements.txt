@@ -1,0 +1,5 @@
+curl_cffi==0.17.1
+fastapi==0.168.1
+pydantic==2.14.4
+selectolax==0.4.13
+uvicorn==0.58.0
