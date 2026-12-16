@@ -1,6 +1,6 @@
 # ASOS UK product API
 
-Search the UK storefront, fetch full or compact product details, and read reviews in GBP. Python and FastAPI serve both individual lookups and ordered batches. No browser, Redis or JavaScript runtime is required.
+Search the UK storefront, fetch full or compact product details, and read reviews in GBP. Python and FastAPI serve both individual lookups and ordered batches. Runs without a database, browser or JavaScript runtime.
 
 [Endpoint reference](API.md) · [Interactive docs](http://127.0.0.1:8000/docs) · [OpenAPI JSON](http://127.0.0.1:8000/openapi.json)
 
@@ -12,7 +12,7 @@ Use Python 3.11–3.14. Run these commands from this directory.
 python3 -m venv .venv
 source .venv/bin/activate
 python -m pip install -r requirements.txt
-python -m uvicorn app:app --host 127.0.0.1 --port 8000 --workers 1
+python app.py
 ```
 
 In another terminal, request one full product. This makes a live UK lookup.
@@ -38,11 +38,21 @@ chmod 600 .env
 
 The [example file](.env.example) uses the default settings and leaves both proxy URLs blank. For Webshare, set `ASOS_PROXY_URL` to a fixed URL from your account. Replace any `{slot}` placeholder with a numeric slot and URL-encode special characters in credentials. Leave `ASOS_FALLBACK_PROXY_URL` empty unless you have a separate backup.
 
-One process shares a single rate limit across requests, redirects, retries and proxies. Keep one worker and one instance unless you coordinate the total rate externally.
+## Worker settings
+
+Run `python app.py` to start four workers on `127.0.0.1:8000`. The parent creates [one clock in shared memory](src/sessions/rate_limit.py) and passes it to every worker, including replacements. Use this launcher for multiple workers. Starting multiple workers directly with the Uvicorn CLI skips that setup and the app rejects the configuration.
+
+```sh
+python app.py --workers 4 --host 127.0.0.1 --port 8000
+```
+
+Set `ASOS_UK_RPS` to the **total** rate for one server. Each POST stays on one worker, which can use all available capacity. Concurrent requests share that budget across workers. Retries, redirects, catalogue lookups and proxy requests all count.
+
+For one worker, use `python app.py --workers 1` or `python -m uvicorn app:app --workers 1`. Independent server launches have separate clocks, even on the same machine. HTTP sessions and caches remain local to each worker.
 
 | Variable | Default | Effect |
 | --- | --- | --- |
-| `ASOS_UK_RPS` | `1` | Upstream starts per second, 1–20. Stay within the approved total. |
+| `ASOS_UK_RPS` | `1` | Total upstream starts per second across workers, 1–20. |
 | `ASOS_DISABLE_CACHE` | `0` | Set to `1` to disable reuse of completed results and URLs. Concurrent identical lookups still share work. |
 | `ASOS_STREAM_PAGES` | `1` | Stop downloading when all five product datasets are present and valid. Set to `0` for the entire page. |
 | `ASOS_PROXY_URL` | unset | Fixed Webshare HTTP(S) proxy at `p.webshare.io`. Defaults to direct access. |
@@ -51,10 +61,25 @@ One process shares a single rate limit across requests, redirects, retries and p
 
 Git ignores `.env`. Keep credentials out of `.env.example` and other tracked files.
 
-## How it works
+## Project structure
 
-- [app.py](app.py) validates inputs and defines the routes. [batching.py](batching.py) uses `run_many` to fetch distinct values once and restore input order.
-- [client.py](client.py) uses `prepare_full` to resolve paths and `details` to read each page. `collect` combines details with paginated reviews. [catalogue.py](catalogue.py) joins summary and stock rows by ID.
-- [transport.py](transport.py) manages HTTP/2, compression, connection recovery and pacing. [product_stream.py](product_stream.py) stops at a complete script boundary. [parsers.py](parsers.py) reads embedded JSON and extracts plain text without executing scripts.
+[app.py](app.py) starts the workers and shares the request clock. [src/server.py](src/server.py) starts FastAPI, opens the shared resources and registers the routes.
 
-The HTTP client identifies itself as `OlostepProductClient` and accepts gzip, deflate, Brotli and Zstandard. A 503 with `Retry-After` pauses new starts for that interval. HTTP 401, 403, 429, 451 or a detected denial page stops new upstream requests for the worker. Resolve the access issue before restarting.
+| Where to look | What belongs there |
+| --- | --- |
+| [src/routes/](src/routes/) | GET and POST handlers for [search](src/routes/search.py), [details](src/routes/details.py), [reviews](src/routes/reviews.py) and [expanded](src/routes/expanded.py). Older aliases live in [legacy.py](src/routes/legacy.py). Register new handlers in [`__init__.py`](src/routes/__init__.py). |
+| [src/schemas.py](src/schemas.py) | Request fields, defaults and validation limits |
+| [src/services/products.py](src/services/products.py) | Product lookups, cache handling, retries and review pagination |
+| [src/asos/](src/asos/) | Storefront requests, catalogue lookups and streamed product pages |
+| [src/parsers/](src/parsers/) | Extract search cards, product fields and reviews from ASOS responses |
+| [src/sessions/](src/sessions/) | Connection pool recovery and shared rate limiting |
+| [src/utils/batching.py](src/utils/batching.py) | Deduplicate inputs, bound concurrent work and restore result order |
+| [src/config.py](src/config.py) · [src/errors.py](src/errors.py) | Project paths, environment loading, proxy validation and shared errors |
+
+For example, follow a full details request from [the route](src/routes/details.py) to [`prepare_full` and `details`](src/services/products.py). The service resolves URLs through [the catalogue](src/asos/catalogue.py), fetches each page through [the transport](src/asos/transport.py) and extracts fields with [the product parser](src/parsers/product.py).
+
+## Access and recovery
+
+The HTTP client identifies itself as `OlostepProductClient` and accepts gzip, deflate, Brotli and Zstandard. A 503 with `Retry-After` pauses new starts for that interval. HTTP 401, 403, 429, 451 or a detected denial page pauses all workers. If the limiter is unavailable, the API refuses new starts.
+
+A replacement worker inherits active pauses. Stopping the entire server clears all timing and pause state. Resolve access restrictions and respect any remaining cooldown before restarting.

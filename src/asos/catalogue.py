@@ -5,9 +5,9 @@ import json
 import time
 from collections import OrderedDict
 
-from parsers import SourceError
+from src.config import BATCH_SIZE
+from src.errors import SourceError
 
-BATCH_SIZE = 100
 PREFIX = "/api/product/catalogue/v4/"
 
 

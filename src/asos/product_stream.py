@@ -6,7 +6,7 @@ from curl_cffi import CurlECode
 from curl_cffi.curl import CURL_WRITEFUNC_ERROR
 from curl_cffi.requests.exceptions import RequestException
 
-from parsers import state
+from src.parsers.product import state
 
 MARKERS = tuple(
     b"window.asos.pdp.config." + key + b" = "

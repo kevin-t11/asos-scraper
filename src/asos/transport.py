@@ -1,12 +1,11 @@
 """Shared UK request-start gate. Downloads proceed outside the scheduling lock."""
 
-import asyncio
 import logging
 import os
 import re
 import time
 from collections import Counter, deque
-from contextlib import AsyncExitStack, asynccontextmanager, contextmanager
+from contextlib import AsyncExitStack, asynccontextmanager
 from email.utils import parsedate_to_datetime
 from urllib.parse import urljoin, urlsplit
 
@@ -14,7 +13,10 @@ from curl_cffi import CurlHttpVersion, CurlMOpt, CurlOpt
 from curl_cffi.requests import AsyncSession
 from curl_cffi.requests.exceptions import RequestException
 
-from product_stream import request_document
+from src.asos.product_stream import request_document
+from src.config import webshare_url
+from src.sessions.pool import TransferPool
+from src.sessions.rate_limit import RateLimiter, SharedClock, StartBlocked
 
 DENIAL_STATUSES = {401, 403, 429, 451}
 logger = logging.getLogger(__name__)
@@ -31,104 +33,16 @@ def retry_seconds(value):
             return 0
 
 
-class StartBlocked(RequestException):
-    """The shared scheduler refused a new upstream transfer."""
-
-
-class TransferPool:
-    """One fixed upstream route. Isolate catalogue I/O from page congestion."""
-
-    def __init__(self, pages, catalogue):
-        if not pages:
-            raise ValueError("At least one page session is required")
-        self.pages = tuple(pages)
-        self.catalogue = catalogue
-        self.active = [0] * len(pages)
-        self.used = [0] * len(pages)
-        self.progress = [0.0] * len(pages)
-        self.cooldown = [0.0] * len(pages)
-        # A drained session must prove it can complete one real page before
-        # it takes normal traffic. Older transfers cannot clear this state.
-        self.recovering = [False] * len(pages)
-
-    @contextmanager
-    def lease(self, catalogue, event, tried_sessions=None):
-        """Prefer healthy idle sessions and require a fast response after a stall."""
-        if catalogue:
-            event["pool"] = "catalogue"
-            yield self.catalogue
-            return
-        # No await between choosing and accounting for the stream.
-        now = time.monotonic()
-
-        for n, active in enumerate(self.active):
-            if active and now - self.progress[n] >= 3.0:
-                self.recovering[n] = True
-
-        def rank(n):
-            waiting = self.recovering[n] and (
-                self.active[n] > 0 or now < self.cooldown[n]
-            )
-            tried = tried_sessions is not None and n in tried_sessions
-            # If every session is impaired, prefer the least loaded one.
-            return waiting, tried, self.active[n], self.used[n]
-
-        slot = min(range(len(self.pages)), key=rank)
-        waiting, repeated, _, _ = rank(slot)
-        probe = self.recovering[slot] and not waiting
-        event.update(
-            pool_repeat=repeated,
-            pool_probe=probe,
-        )
-        if tried_sessions is not None:
-            tried_sessions.add(slot)
-        if not self.active[slot]:
-            self.progress[slot] = now
-        self.active[slot] += 1
-        self.used[slot] += 1
-        event["pool"] = f"page-{slot + 1}"
-        try:
-            yield self.pages[slot]
-        except RequestException:
-            # Prefer another connection for the same proxy while this one drains.
-            self.recovering[slot] = True
-            self.cooldown[slot] = time.monotonic() + 6.0
-            raise
-        else:
-            finished = time.monotonic()
-            self.progress[slot] = finished
-            if probe:
-                # Only this probe was admitted after the previous work drained.
-                # A late response or HTTP error is insufficient proof of recovery.
-                if (
-                    finished - now < 3.0
-                    and event.get("pool_response") == 200
-                    and self.active[slot] == 1
-                ):
-                    self.recovering[slot] = False
-                    self.cooldown[slot] = 0.0
-                else:
-                    self.cooldown[slot] = finished + 6.0
-        finally:
-            self.active[slot] -= 1
-
-
 class Transport:
     """Schedule every upstream attempt, redirect and fallback on one shared clock."""
 
-    def __init__(self, session, fallback=None, *, rps=None):
+    def __init__(self, session, fallback=None, *, rps=None, clock=None):
         self.fallback = fallback
         self.session = session
         self.pooled = isinstance(session, TransferPool)
         self.has_fallback = fallback is not None
-        self.rps = int(os.getenv("ASOS_UK_RPS", "1")) if rps is None else rps
-        if type(self.rps) is not int or not 1 <= self.rps <= 20:
-            raise ValueError("ASOS_UK_RPS must be an integer between 1 and 20")
-        self.interval = 1 / self.rps
-        self.history = deque(maxlen=self.rps)
-        self.lock = asyncio.Lock()
-        self.next = time.monotonic()
-        self.retry_at = 0
+        self.clock = clock if clock is not None else SharedClock(rps, shared=False)
+        self.limiter = RateLimiter(self.clock)
         self.stop = None
         self.first_restriction = None
         self.stats = Counter()
@@ -136,9 +50,10 @@ class Transport:
         self.stream_pages = os.getenv("ASOS_STREAM_PAGES", "1") == "1"
 
     def restrict(self, reason, event, response):
-        """Latch the first denial for the worker without retaining cookies or bodies."""
+        """Share the first denial across workers without retaining cookies or bodies."""
         if self.stop:
             return
+        self.clock.pause(reason=reason)
         self.stop = reason
         self.first_restriction = {
             "reason": reason,
@@ -156,23 +71,6 @@ class Transport:
 
         logger.warning("Upstream requests paused %s", self.first_restriction)
         logger.debug("Recent upstream attempts %s", self.events)
-
-    async def start(self):
-        """Space starts evenly and enforce a rolling one-second limit."""
-        async with self.lock:
-            due = self.next
-            if len(self.history) == self.rps:
-                due = max(due, self.history[0] + 1.002)
-            while not self.stop and due > time.monotonic():
-                await asyncio.sleep(max(0, due - time.monotonic()))
-            if self.stop:
-                raise StartBlocked(self.stop)
-            if time.monotonic() < self.retry_at:
-                raise StartBlocked("Upstream Retry-After in effect")
-            t = time.monotonic()
-            self.history.append(t)
-            self.next = t + self.interval
-            return t
 
     async def get(
         self,
@@ -198,7 +96,7 @@ class Transport:
             else:
                 kind = resource if path.startswith("/api/") else "page"
             event = {
-                "monotonic": await self.start(),
+                "monotonic": await self.limiter.start(),
                 "resource": resource,
                 "kind": kind,
                 "fallback": use_fallback,
@@ -258,32 +156,17 @@ class Transport:
         return await session.get(url, **options)
 
     def check_access(self, r, event):
-        """Apply access restrictions and cooldowns to all sessions on this worker."""
+        """Apply access restrictions and cooldowns across all worker sessions."""
         if r.status_code in DENIAL_STATUSES:
             self.restrict(f"Access restriction HTTP {r.status_code}", event, r)
         if r.status_code in (429, 503) and r.headers.get("retry-after"):
             delay = retry_seconds(r.headers["retry-after"])
-            self.retry_at = max(self.retry_at, time.monotonic() + delay)
+            self.clock.pause(seconds=delay)
         if r.status_code == 200 and (
             b"<title>Access Denied" in r.content[:4096] or "captcha" in r.url.lower()
         ):
             self.restrict("Access restriction page", event, r)
             raise RequestException(self.stop)
-
-
-def webshare_url(name):
-    """Read a fixed proxy URL from the environment without logging credentials."""
-    value = os.getenv(name)
-    if not value:
-        return None
-    parsed = urlsplit(value)
-    if (
-        parsed.hostname != "p.webshare.io"
-        or parsed.scheme not in {"https", "http"}
-        or "{slot}" in value
-    ):
-        raise ValueError(f"{name} must be a fixed Webshare proxy URL")
-    return value
 
 
 def connection(proxy, lifetime=None):
@@ -308,7 +191,7 @@ def connection(proxy, lifetime=None):
 
 
 @asynccontextmanager
-async def open_transport():
+async def open_transport(clock=None):
     """Open one direct session or a fixed Webshare pool with separate catalogue capacity."""
     primary = webshare_url("ASOS_PROXY_URL")
     backup = webshare_url("ASOS_FALLBACK_PROXY_URL")
@@ -324,7 +207,7 @@ async def open_transport():
         else:
             session = await open_session(primary)
         fallback = await open_session(backup) if backup else None
-        transport = Transport(session, fallback)
+        transport = Transport(session, fallback, clock=clock)
         try:
             yield transport
         finally:
