@@ -27,7 +27,18 @@ The app has no built-in authentication. Keep it on loopback or behind an authent
 
 ## Configuration
 
-Export variables in the server shell before startup. One process shares a single rate limit across requests, redirects, retries and proxies. Keep one worker and one instance unless you coordinate the total rate externally.
+The API loads `.env` next to `app.py` at startup, even when launched from another directory. Existing environment variables take precedence. Restart the server after editing the file.
+
+To create a local configuration without overwriting an existing one, run this from the project directory.
+
+```sh
+cp -n .env.example .env
+chmod 600 .env
+```
+
+The [example file](.env.example) uses the default settings and leaves both proxy URLs blank. For Webshare, set `ASOS_PROXY_URL` to a fixed URL from your account. Replace any `{slot}` placeholder with a numeric slot and URL-encode special characters in credentials. Leave `ASOS_FALLBACK_PROXY_URL` empty unless you have a separate backup.
+
+One process shares a single rate limit across requests, redirects, retries and proxies. Keep one worker and one instance unless you coordinate the total rate externally.
 
 | Variable | Default | Effect |
 | --- | --- | --- |
@@ -38,7 +49,7 @@ Export variables in the server shell before startup. One process shares a single
 | `ASOS_POOL` | `1` | Use separate page and catalogue connections with a primary proxy. |
 | `ASOS_FALLBACK_PROXY_URL` | unset | Fixed Webshare backup for timeouts and connection failures only. |
 
-Supply proxy URLs through your environment or secret manager. Resolve any slot placeholder first. Never commit credentials.
+Git ignores `.env`. Keep credentials out of `.env.example` and other tracked files.
 
 ## How it works
 

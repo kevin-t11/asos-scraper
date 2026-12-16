@@ -1,8 +1,10 @@
 """FastAPI entry point for UK product search, details and reviews."""
 
 from contextlib import asynccontextmanager
+from pathlib import Path
 from typing import Annotated, Literal
 
+from dotenv import load_dotenv
 from fastapi import APIRouter, FastAPI, Query
 from fastapi.middleware.gzip import GZipMiddleware
 from fastapi.responses import JSONResponse
@@ -77,6 +79,7 @@ class Bulk(Products):
 @asynccontextmanager
 async def lifespan(app):
     """Share connections and a single upstream rate limit across all routes."""
+    load_dotenv(Path(__file__).with_name(".env"), override=False, interpolate=False)
     async with open_transport() as transport:
         app.state.store = AsosClient(transport)
         try:
