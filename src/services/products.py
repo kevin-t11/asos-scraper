@@ -12,23 +12,19 @@ from urllib.parse import urlencode, urlsplit
 from curl_cffi import CurlECode
 from curl_cffi.requests.exceptions import ConnectionError, RequestException, Timeout
 
-from catalogue import CatalogueRows, compact_product, fetch_batch
-from parsers import (
-    BASE,
-    MissingPrice,
-    SourceError,
-    product,
-    review_page,
-    search,
-    stock_path,
-)
-from transport import StartBlocked, Transport
+from src.asos.catalogue import CatalogueRows, compact_product, fetch_batch
+from src.asos.transport import Transport
+from src.config import BASE, COMPACT_BATCH_SIZE
+from src.errors import MissingPrice, SourceError
+from src.parsers.product import product, stock_path
+from src.parsers.reviews import review_page
+from src.parsers.search import search
+from src.sessions.rate_limit import StartBlocked
 
-COMPACT_BATCH_SIZE = 10
 TRANSIENT_STATUS = {500, 502, 503, 504}
 
 
-class AsosClient:
+class ProductService:
     """Share in-flight lookups even when reuse of completed results is disabled."""
 
     def __init__(self, session: Transport):

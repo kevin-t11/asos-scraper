@@ -1,0 +1,34 @@
+"""Combine full product details and reviews."""
+
+from fastapi import APIRouter, Query, Request
+from fastapi.responses import JSONResponse
+
+from src.schemas import MAX_REVIEWS, PID, ExpandedRequests
+from src.utils.batching import BATCH_RESPONSES, run_many
+
+router = APIRouter()
+
+
+@router.post("/expanded", responses=BATCH_RESPONSES)
+async def get_expanded_products(request: Request, body: ExpandedRequests):
+    """Return details plus up to max_reviews reviews per product."""
+    store = request.app.state.store
+    return await run_many(
+        body.product_ids,
+        "product_id",
+        "expanded",
+        lambda pid: store.collect(pid, "expanded", body.max_reviews),
+    )
+
+
+@router.get(
+    "/{product_id}/expanded", responses={207: {"description": "Partial reviews"}}
+)
+async def expanded_product(
+    request: Request,
+    product_id: PID,
+    max_reviews: int = Query(MAX_REVIEWS, ge=1, le=MAX_REVIEWS),
+):
+    """Include reviews with full details. A failed later page returns partial data and HTTP 207."""
+    data = await request.app.state.store.collect(product_id, "expanded", max_reviews)
+    return JSONResponse(data, status_code=207 if data["error"] else 200)

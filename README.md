@@ -44,7 +44,7 @@ The startup command launches four Uvicorn workers. Set `ASOS_UK_RPS` to the **to
 
 Each POST stays on one worker. Send multiple concurrent requests to use several workers. Use `--workers 1` for a single process with the same rate limit.
 
-[rate_limit.py](rate_limit.py) coordinates workers through `.asos-rate.sqlite3` next to the application. Use a writable local directory on one host. Separate machines and containers with isolated filesystems have independent limits. The database holds timing and access state only. Product caches and HTTP connections remain local to each worker.
+[rate_limit.py](src/sessions/rate_limit.py) coordinates workers through `.asos-rate.sqlite3` next to the application. Use a writable local directory on one host. Separate machines and containers with isolated filesystems have independent limits. The database holds timing and access state only. Product caches and HTTP connections remain local to each worker.
 
 | Variable | Default | Effect |
 | --- | --- | --- |
@@ -57,11 +57,24 @@ Each POST stays on one worker. Send multiple concurrent requests to use several 
 
 Git ignores `.env`. Keep credentials out of `.env.example` and other tracked files.
 
-## How it works
+## Project structure
 
-- [app.py](app.py) validates inputs and defines the routes. [batching.py](batching.py) uses `run_many` to fetch distinct values once and restore input order.
-- [client.py](client.py) uses `prepare_full` to resolve paths and `details` to read each page. `collect` combines details with paginated reviews. [catalogue.py](catalogue.py) joins summary and stock rows by ID.
-- [transport.py](transport.py) manages HTTP/2, compression and connection recovery. [product_stream.py](product_stream.py) stops at a complete script boundary. [parsers.py](parsers.py) reads embedded JSON and extracts plain text without executing scripts.
+[app.py](app.py) keeps the Uvicorn entry point stable. [src/server.py](src/server.py) starts FastAPI, opens the shared resources and registers the routes.
+
+| Where to look | What belongs there |
+| --- | --- |
+| [src/routes/](src/routes/) | GET and POST handlers for [search](src/routes/search.py), [details](src/routes/details.py), [reviews](src/routes/reviews.py) and [expanded](src/routes/expanded.py). Older aliases live in [legacy.py](src/routes/legacy.py). Register new handlers in [`__init__.py`](src/routes/__init__.py). |
+| [src/schemas.py](src/schemas.py) | Request fields, defaults and validation limits |
+| [src/services/products.py](src/services/products.py) | Product lookups, cache handling, retries and review pagination |
+| [src/asos/](src/asos/) | Storefront requests, catalogue lookups and streamed product pages |
+| [src/parsers/](src/parsers/) | Extract search cards, product fields and reviews from ASOS responses |
+| [src/sessions/](src/sessions/) | Connection pool recovery and shared rate limiting |
+| [src/utils/batching.py](src/utils/batching.py) | Deduplicate inputs, bound concurrent work and restore result order |
+| [src/config.py](src/config.py) · [src/errors.py](src/errors.py) | Project paths, environment loading, proxy validation and shared errors |
+
+For example, follow a full details request from [the route](src/routes/details.py) to [`prepare_full` and `details`](src/services/products.py). The service resolves URLs through [the catalogue](src/asos/catalogue.py), fetches each page through [the transport](src/asos/transport.py) and extracts fields with [the product parser](src/parsers/product.py).
+
+## Access and recovery
 
 The HTTP client identifies itself as `OlostepProductClient` and accepts gzip, deflate, Brotli and Zstandard. A 503 with `Retry-After` pauses new starts for that interval. HTTP 401, 403, 429, 451 or a detected denial page pauses new starts across all workers, including after a restart. If the limiter is unavailable, the API refuses new starts.
 

@@ -2,21 +2,14 @@
 
 import json
 import re
-from urllib.parse import parse_qs, urljoin, urlsplit
+from urllib.parse import parse_qs, urlsplit
 
 from selectolax.lexbor import LexborHTMLParser
 
-BASE = "https://www.asos.com"
+from src.errors import MissingPrice, SourceError
+from src.parsers.reviews import review
+
 DECODER = json.JSONDecoder()
-
-
-class SourceError(Exception):
-    """Safe upstream error and HTTP status for a single lookup."""
-
-    def __init__(self, message, status=502):
-        self.message = message
-        self.status = status
-        super().__init__(message)
 
 
 def state(html, key, default=None):
@@ -43,95 +36,6 @@ def plain(value):
     if not value:
         return None
     return LexborHTMLParser(value).body.text(separator=" ", strip=True)
-
-
-def search(html, page):
-    """Extract product cards and pagination from embedded search JSON."""
-    marker = "asos.plp._data=JSON.parse('"
-    if marker not in html:
-        raise SourceError("Search state missing")
-    raw = html.split(marker, 1)[1].split("');", 1)[0]
-    # Only decode the outer JavaScript string. Never eval storefront code.
-    raw = re.sub(r"\\(['\\])", lambda m: m[1], raw)
-    data = json.loads(raw)["search"]
-    if data.get("error") or data.get("redirectUrl"):
-        raise SourceError("Search error or redirect")
-    items = []
-    for item in data["products"]:
-        if not item.get("id") or not item.get("url"):
-            continue
-        product_id = str(item["id"])
-        path = urljoin(BASE + "/", item["url"]).split("#")[0]
-        items.append(
-            {
-                "product_id": product_id,
-                "product_code": str(item.get("productCode") or ""),
-                "name": item["description"],
-                "brand": item.get("brandName"),
-                "colour": item.get("colour"),
-                "url": path,
-                "price": item["price"]
-                if item.get("reducedPrice") is None
-                else item["reducedPrice"],
-                "original_price": item["price"],
-                "currency": "GBP",
-                "image": re.sub(r"^(?:https?:)?/*", "https://", item.get("image") or "")
-                if item.get("image")
-                else None,
-            }
-        )
-    if data["itemCount"] and not items:
-        raise SourceError("No parseable search cards")
-    return {
-        "query": data["searchTerm"],
-        "page": page,
-        "total": data["itemCount"],
-        "page_size": data["pageSize"],
-        "products": items,
-    }
-
-
-def review(item, pid):
-    """Normalize a review from the page or the reviews endpoint."""
-    return {
-        "review_id": str(item["id"]),
-        "product_id": str(item.get("productId") or pid),
-        "rating": item["rating"],
-        "title": item.get("title"),
-        "text": item.get("reviewText"),
-        "locale": item.get("contentLocale"),
-        "recency": item.get("submissionRecency"),
-        "photos": item.get("photos", []),
-        "badges": item.get("badges"),
-        "submitted_at": item.get("submissionTime"),
-        "recommended": item.get("isRecommended"),
-    }
-
-
-def review_page(data, pid, offset):
-    """Verify the result count and product ownership before computing the next offset."""
-    total = data["totalResults"]
-    items = [review(r, pid) for r in data["results"]]
-    if not isinstance(total, int) or total < 0 or (not items and offset < total):
-        raise SourceError("Inconsistent reviews response")
-    if not data.get("familyGroupReviewsIncluded") and any(
-        r["product_id"] != pid for r in items
-    ):
-        raise SourceError("Wrong review product")
-    return {
-        "product_id": pid,
-        "offset": offset,
-        "total": total,
-        "reviews": items,
-        "family_reviews": bool(data.get("familyGroupReviewsIncluded")),
-        "summary": data.get("reviewsSummary"),
-        "next_offset": offset + len(items) if offset + len(items) < total else None,
-    }
-
-
-class MissingPrice(SourceError):
-    def __init__(self):
-        super().__init__("Missing product price")
 
 
 def stock_path(html, pid):

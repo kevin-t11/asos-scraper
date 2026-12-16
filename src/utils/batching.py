@@ -4,10 +4,13 @@ import asyncio
 
 from fastapi.responses import JSONResponse
 
-from catalogue import BATCH_SIZE
-from parsers import SourceError
+from src.config import BATCH_SIZE
+from src.errors import SourceError
 
 PIPELINE_DEPTH = 3
+BATCH_RESPONSES = {
+    207: {"description": "Partial success. Inspect items[].ok and any errors."}
+}
 
 
 async def fetch_item(value, field, lookup):
