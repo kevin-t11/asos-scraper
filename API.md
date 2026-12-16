@@ -1,42 +1,273 @@
-# Product endpoints
+# ASOS UK product API
 
-Base path `/asos/v1/product` · UK only · Prices in GBP
+Use **search** to discover product IDs, **details** to check price and availability, **reviews** to page through customer feedback, and **expanded** to get full details and reviews together.
 
-Use GET for one result and POST with `Content-Type: application/json` for arrays. IDs contain 1–12 digits. POST also accepts integers and returns IDs as strings. Extra body fields produce HTTP 422.
+[Run locally](README.md#run-locally) · [Interactive docs](http://127.0.0.1:8000/docs) · [OpenAPI schema](http://127.0.0.1:8000/openapi.json) · [Batch results](#batch-results) · [Errors](#errors)
 
-| Operation | GET example | POST path | Example JSON body |
+## Endpoints
+
+| Method | Path | Input | Returns |
 | --- | --- | --- | --- |
-| Search | `/search?q=blue%20jeans&page=1` | `/search` | `{"keywords":["blue jeans","tshirt"],"page":1}` |
-| Full details | `/211638467/details` | `/details` | `{"product_ids":["211638467","204887432"]}` |
-| Compact details | POST only | `/details` | `{"product_ids":[211638467],"view":"compact"}` |
-| Review page | `/211638467/reviews?offset=0` | `/reviews` | `{"product_ids":[211638467],"offset":0}` |
-| Details and reviews | `/211638467/expanded?max_reviews=10` | `/expanded` | `{"product_ids":[211638467],"max_reviews":10}` |
+| GET | `/asos/v1/product/search` | `q`, optional `page` | [One search page](#search) |
+| POST | `/asos/v1/product/search` | 1–20 `keywords`, optional `page` | [One page per keyword](#search) |
+| GET | `/asos/v1/product/{product_id}/details` | One ID in the path | [Full details](#details) |
+| POST | `/asos/v1/product/details` | 1 or more `product_ids`, optional `view`, `country`, `currency` | [Full or compact details per ID](#details) |
+| GET | `/asos/v1/product/{product_id}/reviews` | One ID, optional `offset` | [One review page](#reviews) |
+| POST | `/asos/v1/product/reviews` | 1–20 `product_ids`, optional `offset` | [One review page per ID](#reviews) |
+| GET | `/asos/v1/product/{product_id}/expanded` | One ID, optional `max_reviews` | [Full details with reviews](#expanded) |
+| POST | `/asos/v1/product/expanded` | 1–20 `product_ids`, optional `max_reviews` | [Full details with reviews per ID](#expanded) |
 
-## Choose a response
+## Making requests
 
-**Search** accepts 1–20 keywords of 1–150 characters. `page` defaults to 1 and allows 1–1,000. Each result contains `query`, `page`, `total`, `page_size` and `products`. Cards include the ID, code, name, brand, colour, URL, image and current and original prices.
+Start the server using the [README](README.md). Set this variable once in the terminal where you run the examples.
 
-**Details** accepts one or more IDs with no fixed array maximum. Use `view` to control the fields. Optional `country` and `currency` accept only `GB` and `GBP`. The default is `full`.
+```sh
+BASE='http://127.0.0.1:8000/asos/v1/product'
+```
 
-| Field group | Full | Compact |
+- The local service requires no API key. A deployment behind a gateway may require authentication.
+- The storefront is UK only. Prices are in GBP. Examples use illustrative data and omit some optional fields.
+- Use the digits after `/prd/` in an ASOS product URL. For `/prd/211638467#colourWayId-211638474`, send `211638467`. The colour way ID identifies a different field.
+- Product IDs contain 1–12 digits. JSON bodies accept strings or integers. Responses use strings for product IDs.
+- GET returns a single JSON object. POST takes a JSON object containing an array and returns [ordered results](#batch-results), even for a single input. Send `Content-Type: application/json`. Unknown body fields produce HTTP 422.
+
+## Search
+
+Use `q` for one term or `keywords` for up to 20 terms. Each term must contain 1–150 characters and cannot be blank. `page` starts at 1, defaults to 1 and accepts values up to 1,000. A POST applies the same page number to every keyword.
+
+```sh
+curl --compressed --get "$BASE/search" --data-urlencode 'q=blue jeans' --data 'page=1'
+
+curl --compressed "$BASE/search" -H 'Content-Type: application/json' \
+  -d '{"keywords":["blue jeans","white tshirt"],"page":1}'
+```
+
+**Example GET response** · For POST, read the same object from `items[].data`.
+
+```json
+{
+  "query": "blue jeans",
+  "page": 1,
+  "total": 1,
+  "page_size": 72,
+  "products": [
+    {
+      "product_id": "204887432",
+      "product_code": "12345678",
+      "name": "Straight leg jeans",
+      "brand": "Example",
+      "colour": "Blue",
+      "price": 32,
+      "original_price": 40,
+      "currency": "GBP",
+      "url": "https://www.asos.com/example/jeans/prd/204887432",
+      "image": "https://images.asos-media.com/products/example/204887432-1.jpg"
+    }
+  ]
+}
+```
+
+Use `products[].product_id` for subsequent lookups. `price` reflects the current offer. `original_price` is the price before a reduction. Request the next page while `page × page_size < total` and `page < 1000`. A search with no matches can return `total: 0` and `products: []`.
+
+## Details
+
+GET always returns the full view. Use POST to select a view, including for one ID. A product URL is unnecessary.
+
+```sh
+curl --compressed "$BASE/211638467/details"
+
+curl --compressed "$BASE/details" -H 'Content-Type: application/json' \
+  -d '{"product_ids":["211638467","204887432"],"view":"full","country":"GB","currency":"GBP"}'
+
+curl --compressed "$BASE/details" -H 'Content-Type: application/json' \
+  -d '{"product_ids":[211638467],"view":"compact"}'
+```
+
+| POST field | Required | Values and defaults |
 | --- | --- | --- |
-| Product | ID, code, name, brand, brand ID, URL, images | Same core fields plus colour |
-| Price and inventory | Price, currency, previous price, discount percentage, availability | Same |
-| Variants | ID, SKU, size, colour, colour way ID, availability, low stock, restocking, price object | ID, availability, low stock, restocking, current price value |
-| Page data | Description, brand description, fit, size guide, materials, care, manufacture country, type, gender, media, categories | Omitted |
-| Ratings | Average, count, distribution, sub-ratings, summary | Omitted |
+| `product_ids` | Yes | Nonempty array. The API sets no fixed maximum for details. |
+| `view` | No | `full` (default) or `compact` |
+| `country` | No | `GB` only, the default |
+| `currency` | No | `GBP` only, the default |
 
-Full POST includes `country` and uses response mode `details`. It resolves paths in groups of up to 100, then reads individual product pages. Compact uses catalogue and inventory requests in groups of 10 and returns mode `compact`. Unavailable optional fields can be null. Use expanded for individual review text.
+### Choosing a view
 
-**Reviews** accepts 1–20 IDs. `offset` defaults to 0 and allows 0–100,000. Each page contains `product_id`, `offset`, `total`, up to ten `reviews`, `family_reviews`, `summary` and `next_offset`. Follow each product’s own `next_offset` until null. A family review can reference a related product ID.
+| | Full | Compact |
+| --- | --- | --- |
+| Best for | Product pages, size selection, descriptions and ratings | Price and stock monitoring |
+| POST response `mode` | `details` | `compact` |
+| Shared fields | `product_id`, `product_code`, `name`, `brand`, `brand_id`, `url`, `images`, `price`, `previous_price`, `discount_percentage`, `currency`, `in_stock`, `variants` | Same field names |
+| Variant fields | ID, SKU, size, colour, colour way ID, stock flags and price object | ID, stock flags and numeric current price |
+| Colour and images | Colour per variant and storefront image data | Top-level `colour` and image entries with `url`, `colour`, `is_primary` |
+| Description and ratings | Included when available | Omitted |
 
-**Expanded** accepts 1–20 IDs. `max_reviews` allows 1–500 per product and defaults to 500. Results include `product_id`, `details`, `reviews`, `total_reviews`, `complete`, `next_offset` and `error`. A requested cap can leave `complete` false with no error. Continue via the reviews endpoint. A later page failure preserves the reviews collected so far and sets `error`.
+For large arrays, full lookups resolve URLs in groups of up to 100 and then fetch individual product pages. Compact lookups use catalogue and stock data in groups of 10. These are internal group sizes. You can send 1,000 IDs in a single details POST.
 
-## Read batch results
+**Example full GET response** · Full POST adds `"country": "GB"` inside each successful data object.
 
-GET returns the data object directly. POST preserves order and repeats duplicates in the output. Counts include every input position. Search items use `keyword` in place of `product_id`.
+```json
+{
+  "product_id": "211638467",
+  "product_code": "98765432",
+  "name": "Patchwork bomber jacket",
+  "brand": "Example",
+  "description": "Oversized zip-through jacket",
+  "materials": "Cotton blend",
+  "price": 80,
+  "previous_price": 100,
+  "discount_percentage": 20,
+  "currency": "GBP",
+  "in_stock": true,
+  "variants": [
+    {
+      "variant_id": "211638475",
+      "sku": "SKU-M",
+      "size": "M",
+      "colour": "Multi",
+      "colour_way_id": 211638474,
+      "in_stock": true,
+      "low_stock": false,
+      "restocking": false,
+      "price": {"current": {"value": 80}}
+    }
+  ],
+  "average_rating": 4.5,
+  "review_count": 2
+}
+```
 
-Example mixed response with illustrative IDs and HTTP 207
+Full details also expose `product_type`, `gender`, `fit`, `country_of_manufacture`, `brand_description`, `size_and_fit`, `care`, `size_guide`, `media`, `categories`, `rating_distribution`, `sub_ratings` and `review_summary`. Optional values may be `null`. Use [expanded](#expanded) for individual review text.
+
+**Example compact POST response**
+
+```json
+{
+  "mode": "compact",
+  "succeeded": 1,
+  "failed": 0,
+  "items": [
+    {
+      "product_id": "211638467",
+      "ok": true,
+      "data": {
+        "product_id": "211638467",
+        "product_code": "98765432",
+        "name": "Patchwork bomber jacket",
+        "brand": "Example",
+        "brand_id": 123,
+        "url": "https://www.asos.com/example/jacket/prd/211638467",
+        "images": [],
+        "colour": "Multi",
+        "price": 80,
+        "previous_price": 100,
+        "discount_percentage": 20,
+        "currency": "GBP",
+        "in_stock": true,
+        "variants": [
+          {"variant_id": "211638475", "in_stock": true, "low_stock": false, "restocking": false, "price": 80}
+        ]
+      }
+    }
+  ]
+}
+```
+
+## Reviews
+
+Returns up to 10 reviews per product. `offset` is the number of reviews to skip, starting at 0. It defaults to 0 and accepts 0–100,000. POST accepts 1–20 IDs and applies the same offset to each.
+
+```sh
+curl --compressed "$BASE/211638467/reviews?offset=0"
+
+curl --compressed "$BASE/reviews" -H 'Content-Type: application/json' \
+  -d '{"product_ids":["211638467","204887432"],"offset":0}'
+```
+
+**Example GET response** · Optional review fields may be null.
+
+```json
+{
+  "product_id": "211638467",
+  "offset": 0,
+  "total": 2,
+  "reviews": [
+    {
+      "review_id": "901",
+      "product_id": "211638467",
+      "rating": 5,
+      "title": "Good fit",
+      "text": "Roomy enough for a jumper.",
+      "locale": "en-GB",
+      "recency": "2 days ago",
+      "submitted_at": "2026-10-10T12:00:00Z",
+      "recommended": true,
+      "photos": [],
+      "badges": null
+    },
+    {
+      "review_id": "902",
+      "product_id": "211638467",
+      "rating": 4,
+      "title": null,
+      "text": "Warm and comfortable.",
+      "locale": "en-GB",
+      "recency": null,
+      "submitted_at": null,
+      "recommended": true,
+      "photos": [],
+      "badges": null
+    }
+  ],
+  "family_reviews": false,
+  "summary": null,
+  "next_offset": null
+}
+```
+
+Follow each product’s `next_offset` until it is `null`. For example, if a page returns `next_offset: 10`, request `/211638467/reviews?offset=10`. Products can finish at different times. When `family_reviews` is true, a review may carry a related product’s ID.
+
+## Expanded
+
+Returns full details plus individual reviews. `max_reviews` limits the number of reviews **per product**. It accepts 1–500 and defaults to 500. POST accepts 1–20 IDs. Set a smaller limit when you only need a sample.
+
+```sh
+curl --compressed "$BASE/211638467/expanded?max_reviews=1"
+
+curl --compressed "$BASE/expanded" -H 'Content-Type: application/json' \
+  -d '{"product_ids":["211638467","204887432"],"max_reviews":10}'
+```
+
+**Example GET response** · The nested `details` and `reviews` use the shapes shown above.
+
+```json
+{
+  "product_id": "211638467",
+  "details": {"product_id": "211638467", "name": "Patchwork bomber jacket", "review_count": 2},
+  "reviews": [{"review_id": "901", "rating": 5, "text": "Roomy enough for a jumper."}],
+  "total_reviews": 2,
+  "complete": false,
+  "next_offset": 1,
+  "error": null
+}
+```
+
+Here the request succeeded and stopped at `max_reviews=1`. To continue without fetching the product again, call `GET /asos/v1/product/211638467/reviews?offset=1`.
+
+| Result | Meaning |
+| --- | --- |
+| `complete: true` | All reported reviews were collected, including when there are zero reviews. |
+| `complete: false`, `error: null` | The requested limit was reached. Use `next_offset` for more reviews. |
+| `error` contains a message | A later page failed, changed or contained duplicates. Keep the available data and check review IDs when resuming. |
+
+## Batch results
+
+Every POST returns `mode`, `succeeded`, `failed` and `items` after the request passes validation. Items follow input order. The service fetches duplicate inputs once and repeats their results. For example, `[12,13,12]` produces three items and the counts include both occurrences of `12`.
+
+- Search items identify the input with `keyword`. All other operations use `product_id`.
+- When `ok` is true, read `data`. When it is false, check `status` and `error`. Partial expanded results retain `data` and put the error in `data.error`.
+- A batch with both successes and failures returns HTTP 207. A batch with no successful items returns HTTP 502. Inspect the items in either case.
+
+**Example HTTP 207** · One product has no reviews and the other could not be found.
 
 ```json
 {
@@ -57,10 +288,20 @@ Example mixed response with illustrative IDs and HTTP 207
 }
 ```
 
-- **200** indicates success. **207** means mixed batch results or a single expanded result with partial reviews. **502** also covers batches where every item failed.
-- Check `items[].ok`. Failed lookups include `status` and `error`. A partial expanded item has `ok: false` and retains `data.error` and usable data.
-- Single lookup errors return `{"error":"..."}` with 404 for missing resources, 502 for response or transport errors, 503 for upstream unavailability or paused access, and 504 for timeouts or connection failures. Validation errors use 422 with `detail`.
+## Errors
+
+| HTTP status | Meaning | What to do |
+| --- | --- | --- |
+| 200 | Successful lookup or all batch items succeeded | For expanded responses, check `complete` if you need every review. |
+| 207 | Mixed batch or partial expanded GET | Keep successful data and inspect errors. |
+| 404 | Resource missing | Verify the product ID. POST records this status on the item. |
+| 422 | Invalid request | Read `detail[].loc` and `detail[].msg`. Fix the request before resending. |
+| 502 | Invalid upstream data, transport error or all batch items failed | Inspect `error` or each failed item. |
+| 503 | Upstream unavailable or access paused | Respect the pause. Resolve access restrictions before retrying. |
+| 504 | Timeout or connection failure | Retry only affected IDs once connectivity recovers. |
+
+A failed single lookup returns an object such as `{"error":"Resource not found"}`. A validation error rejects the entire request, even if only one array entry is invalid.
 
 ## Compatibility
 
-Existing clients can use the older `/v1/asos/products` prefix, GET `/{product_id}/enriched` and POST `/bulk`. The latter accepts 2–20 IDs, `mode` of `details` (default), `reviews`, `expanded` or `enriched`, and `max_reviews` of 1–500 (default 10). Use the operation-specific POST routes above for new clients.
+Existing clients can use the older `/v1/asos/products` prefix and GET `/{product_id}/enriched` as an alias for expanded. POST `/bulk` accepts 2–20 `product_ids`, `mode` of `details` (default), `reviews`, `expanded` or `enriched`, and `max_reviews` of 1–500 (default 10). For new integrations, use the operation-specific POST routes in the [endpoint table](#endpoints).
