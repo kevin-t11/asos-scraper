@@ -1,6 +1,7 @@
 """FastAPI configuration, shared application resources and error handling."""
 
 from contextlib import asynccontextmanager
+from multiprocessing import parent_process
 
 from fastapi import FastAPI
 from fastapi.middleware.gzip import GZipMiddleware
@@ -12,13 +13,19 @@ from src.errors import SourceError
 from src.routes import ROOT, products
 from src.routes.legacy import LEGACY_ROOT
 from src.services.products import ProductService
+from src.sessions.rate_limit import SharedClock
 
 
 @asynccontextmanager
 async def lifespan(app):
     """Share connections and a single upstream rate limit across all routes."""
     load_environment()
-    async with open_transport() as transport:
+    clock = getattr(app.state, "clock", None)
+    if clock is None and parent_process() is not None:
+        raise RuntimeError(
+            "Use python app.py --workers 4 to share the upstream rate limit"
+        )
+    async with open_transport(clock) as transport:
         app.state.store = ProductService(transport)
         try:
             yield
@@ -43,3 +50,9 @@ async def source_failure(request, exc):
 
 app.include_router(products, prefix=ROOT)
 app.include_router(products, prefix=LEGACY_ROOT, include_in_schema=False)
+
+
+def worker_app(clock: SharedClock) -> FastAPI:
+    """Attach the parent clock before opening any worker-local HTTP sessions."""
+    app.state.clock = clock
+    return app

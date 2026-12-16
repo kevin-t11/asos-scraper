@@ -1,13 +1,15 @@
-"""One UK request clock for all workers using the same local SQLite file."""
+"""One in-memory request clock shared by a family of Uvicorn workers."""
 
 import asyncio
-import sqlite3
+import multiprocessing
+import os
+import threading
 import time
+from contextlib import contextmanager
 
 from curl_cffi.requests.exceptions import RequestException
 
 # Leave 10 ms per rolling second for the time from a grant to dispatch.
-# If SQLite commits slowly, discard that slot instead of starting late.
 WINDOW = 1.010
 MAX_GRANT_AGE = 0.008
 
@@ -16,63 +18,63 @@ class StartBlocked(RequestException):
     """No upstream request was allowed to start."""
 
 
-class RateLimiter:
-    """Space starts across processes. Release the database lock before sleeping or downloading."""
+class SharedClock:
+    """Create once in the parent and pass the same memory to each spawned worker."""
 
-    def __init__(self, rps, database):
-        if type(rps) is not int or not 1 <= rps <= 20:
+    def __init__(self, rps=None, *, shared=True):
+        self.rps = int(os.getenv("ASOS_UK_RPS", "1")) if rps is None else rps
+        if type(self.rps) is not int or not 1 <= self.rps <= 20:
             raise ValueError("ASOS_UK_RPS must be an integer between 1 and 20")
-        self.interval = WINDOW / rps
-        self.lock = asyncio.Lock()
-        self.db = sqlite3.connect(database, timeout=0.25, isolation_level=None)
-        self.db.execute(
-            """CREATE TABLE IF NOT EXISTS pacing (
-                id INTEGER PRIMARY KEY, last_start REAL, retry_at REAL, stop TEXT
-            )"""
-        )
-        self.db.execute("INSERT OR IGNORE INTO pacing VALUES (1, 0, 0, NULL)")
+        ctx = multiprocessing.get_context("spawn")
+        self.lock = ctx.Lock() if shared else threading.Lock()
+        self.next_start = ctx.RawValue("d", 0)
+        self.retry_at = ctx.RawValue("d", 0)
+        self.stop = ctx.RawArray("c", 128)
 
-    def close(self):
-        """Release this worker's connection without resetting other workers."""
-        self.db.close()
+    @contextmanager
+    def locked(self):
+        """Fail closed if a worker exits while holding the shared lock."""
+        if not self.lock.acquire(timeout=0.25):
+            raise StartBlocked("Shared rate limiter unavailable")
+        try:
+            yield
+        finally:
+            self.lock.release()
 
     def pause(self, *, reason=None, seconds=0):
-        """Keep the first denial and the longest Retry-After across workers."""
-        self.db.execute(
-            """UPDATE pacing SET stop = coalesce(stop, ?),
-               retry_at = max(retry_at, ?) WHERE id = 1""",
-            (reason, time.time() + seconds),
-        )
+        """Keep the first denial and the longest cooldown across workers."""
+        with self.locked():
+            if reason and not self.stop.value:
+                self.stop.value = reason.encode("utf-8")[:127]
+            self.retry_at.value = max(self.retry_at.value, time.monotonic() + seconds)
 
-    def _try_start(self):
-        # Read the clock after obtaining the write lock so stale timestamps
-        # cannot let two processes claim the same start.
-        with self.db:
-            self.db.execute("BEGIN IMMEDIATE")
-            last, retry_at, stop = self.db.execute(
-                "SELECT last_start, retry_at, stop FROM pacing WHERE id = 1"
-            ).fetchone()
-            if stop:
-                raise StartBlocked(stop)
-            if time.time() < retry_at:
-                raise StartBlocked("Upstream Retry-After in effect")
-
+    def try_start(self):
+        """Claim the next available start or return the time left to wait."""
+        with self.locked():
+            if self.stop.value:
+                raise StartBlocked(self.stop.value.decode("utf-8", errors="replace"))
             now = time.monotonic()
-            # A previous boot can leave a larger monotonic timestamp.
-            if last <= now < last + self.interval:
-                return None, last + self.interval - now
-            self.db.execute("UPDATE pacing SET last_start = ? WHERE id = 1", (now,))
+            if now < self.retry_at.value:
+                raise StartBlocked("Upstream Retry-After in effect")
+            if now < self.next_start.value:
+                return None, self.next_start.value - now
+            self.next_start.value = now + WINDOW / self.rps
             return now, 0
 
+
+class RateLimiter:
+    """Queue tasks locally so only one waiter per worker competes for a start."""
+
+    def __init__(self, clock: SharedClock):
+        self.clock = clock
+        self.lock = asyncio.Lock()
+
     async def start(self):
-        """Let one coroutine per worker compete for the next available start."""
+        """Release the process lock before sleeping, and discard stale grants."""
         async with self.lock:
             expired = 0
             while expired < 3:
-                try:
-                    started, delay = self._try_start()
-                except sqlite3.Error as exc:
-                    raise StartBlocked("Shared rate limiter unavailable") from exc
+                started, delay = self.clock.try_start()
                 if started is None:
                     await asyncio.sleep(delay)
                 elif time.monotonic() - started <= MAX_GRANT_AGE:

@@ -1,6 +1,6 @@
 # ASOS UK product API
 
-Search the UK storefront, fetch full or compact product details, and read reviews in GBP. Python and FastAPI serve both individual lookups and ordered batches. No browser, Redis or JavaScript runtime is required.
+Search the UK storefront, fetch full or compact product details, and read reviews in GBP. Python and FastAPI serve both individual lookups and ordered batches. Runs without a database, browser or JavaScript runtime.
 
 [Endpoint reference](API.md) · [Interactive docs](http://127.0.0.1:8000/docs) · [OpenAPI JSON](http://127.0.0.1:8000/openapi.json)
 
@@ -12,7 +12,7 @@ Use Python 3.11–3.14. Run these commands from this directory.
 python3 -m venv .venv
 source .venv/bin/activate
 python -m pip install -r requirements.txt
-python -m uvicorn app:app --host 127.0.0.1 --port 8000 --workers 4
+python app.py
 ```
 
 In another terminal, request one full product. This makes a live UK lookup.
@@ -40,11 +40,15 @@ The [example file](.env.example) uses the default settings and leaves both proxy
 
 ## Worker settings
 
-The startup command launches four Uvicorn workers. Set `ASOS_UK_RPS` to the **total** allowed request starts per second. One active worker can use the entire budget. When several workers have work, they compete for the next available start. Retries, redirects, catalogue lookups and proxy requests all count.
+Run `python app.py` to start four workers on `127.0.0.1:8000`. The parent creates [one clock in shared memory](src/sessions/rate_limit.py) and passes it to every worker, including replacements. Use this launcher for multiple workers. Starting multiple workers directly with the Uvicorn CLI skips that setup and the app rejects the configuration.
 
-Each POST stays on one worker. Send multiple concurrent requests to use several workers. Use `--workers 1` for a single process with the same rate limit.
+```sh
+python app.py --workers 4 --host 127.0.0.1 --port 8000
+```
 
-[rate_limit.py](src/sessions/rate_limit.py) coordinates workers through `.asos-rate.sqlite3` next to the application. Use a writable local directory on one host. Separate machines and containers with isolated filesystems have independent limits. The database holds timing and access state only. Product caches and HTTP connections remain local to each worker.
+Set `ASOS_UK_RPS` to the **total** rate for one server. Each POST stays on one worker, which can use all available capacity. Concurrent requests share that budget across workers. Retries, redirects, catalogue lookups and proxy requests all count.
+
+For one worker, use `python app.py --workers 1` or `python -m uvicorn app:app --workers 1`. Independent server launches have separate clocks, even on the same machine. HTTP sessions and caches remain local to each worker.
 
 | Variable | Default | Effect |
 | --- | --- | --- |
@@ -59,7 +63,7 @@ Git ignores `.env`. Keep credentials out of `.env.example` and other tracked fil
 
 ## Project structure
 
-[app.py](app.py) keeps the Uvicorn entry point stable. [src/server.py](src/server.py) starts FastAPI, opens the shared resources and registers the routes.
+[app.py](app.py) starts the workers and shares the request clock. [src/server.py](src/server.py) starts FastAPI, opens the shared resources and registers the routes.
 
 | Where to look | What belongs there |
 | --- | --- |
@@ -76,10 +80,6 @@ For example, follow a full details request from [the route](src/routes/details.p
 
 ## Access and recovery
 
-The HTTP client identifies itself as `OlostepProductClient` and accepts gzip, deflate, Brotli and Zstandard. A 503 with `Retry-After` pauses new starts for that interval. HTTP 401, 403, 429, 451 or a detected denial page pauses new starts across all workers, including after a restart. If the limiter is unavailable, the API refuses new starts.
+The HTTP client identifies itself as `OlostepProductClient` and accepts gzip, deflate, Brotli and Zstandard. A 503 with `Retry-After` pauses new starts for that interval. HTTP 401, 403, 429, 451 or a detected denial page pauses all workers. If the limiter is unavailable, the API refuses new starts.
 
-After the upstream access issue has been resolved, stop all workers and clear only the recorded denial before restarting. This preserves the current rate and any remaining cooldown.
-
-```sh
-sqlite3 .asos-rate.sqlite3 'UPDATE pacing SET stop = NULL WHERE id = 1'
-```
+A replacement worker inherits active pauses. Stopping the entire server clears all timing and pause state. Resolve access restrictions and respect any remaining cooldown before restarting.

@@ -14,9 +14,9 @@ from curl_cffi.requests import AsyncSession
 from curl_cffi.requests.exceptions import RequestException
 
 from src.asos.product_stream import request_document
-from src.config import RATE_LIMIT_DB, webshare_url
+from src.config import webshare_url
 from src.sessions.pool import TransferPool
-from src.sessions.rate_limit import RateLimiter, StartBlocked
+from src.sessions.rate_limit import RateLimiter, SharedClock, StartBlocked
 
 DENIAL_STATUSES = {401, 403, 429, 451}
 logger = logging.getLogger(__name__)
@@ -36,13 +36,13 @@ def retry_seconds(value):
 class Transport:
     """Schedule every upstream attempt, redirect and fallback on one shared clock."""
 
-    def __init__(self, session, fallback=None, *, rps=None, database=":memory:"):
+    def __init__(self, session, fallback=None, *, rps=None, clock=None):
         self.fallback = fallback
         self.session = session
         self.pooled = isinstance(session, TransferPool)
         self.has_fallback = fallback is not None
-        self.rps = int(os.getenv("ASOS_UK_RPS", "1")) if rps is None else rps
-        self.limiter = RateLimiter(self.rps, database)
+        self.clock = clock if clock is not None else SharedClock(rps, shared=False)
+        self.limiter = RateLimiter(self.clock)
         self.stop = None
         self.first_restriction = None
         self.stats = Counter()
@@ -53,7 +53,7 @@ class Transport:
         """Share the first denial across workers without retaining cookies or bodies."""
         if self.stop:
             return
-        self.limiter.pause(reason=reason)
+        self.clock.pause(reason=reason)
         self.stop = reason
         self.first_restriction = {
             "reason": reason,
@@ -161,7 +161,7 @@ class Transport:
             self.restrict(f"Access restriction HTTP {r.status_code}", event, r)
         if r.status_code in (429, 503) and r.headers.get("retry-after"):
             delay = retry_seconds(r.headers["retry-after"])
-            self.limiter.pause(seconds=delay)
+            self.clock.pause(seconds=delay)
         if r.status_code == 200 and (
             b"<title>Access Denied" in r.content[:4096] or "captcha" in r.url.lower()
         ):
@@ -191,7 +191,7 @@ def connection(proxy, lifetime=None):
 
 
 @asynccontextmanager
-async def open_transport():
+async def open_transport(clock=None):
     """Open one direct session or a fixed Webshare pool with separate catalogue capacity."""
     primary = webshare_url("ASOS_PROXY_URL")
     backup = webshare_url("ASOS_FALLBACK_PROXY_URL")
@@ -207,8 +207,7 @@ async def open_transport():
         else:
             session = await open_session(primary)
         fallback = await open_session(backup) if backup else None
-        transport = Transport(session, fallback, database=RATE_LIMIT_DB)
-        stack.callback(transport.limiter.close)
+        transport = Transport(session, fallback, clock=clock)
         try:
             yield transport
         finally:

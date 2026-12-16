@@ -7,7 +7,6 @@ from urllib.parse import urlsplit
 from dotenv import load_dotenv
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
-RATE_LIMIT_DB = PROJECT_ROOT / ".asos-rate.sqlite3"
 BASE = "https://www.asos.com"
 BATCH_SIZE = 100
 COMPACT_BATCH_SIZE = 10
