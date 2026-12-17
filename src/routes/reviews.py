@@ -1,8 +1,16 @@
 """Fetch review pages by product ID and offset."""
 
+from typing import Annotated
+
 from fastapi import APIRouter, Query, Request
 
-from src.schemas import PID, ReviewRequests
+from src.schemas import (
+    DEFAULT_REVIEW_SORT,
+    MAX_REVIEW_PAGE,
+    PID,
+    ReviewRequests,
+    ReviewSort,
+)
 from src.utils.batching import BATCH_RESPONSES, run_many
 
 router = APIRouter()
@@ -16,13 +24,17 @@ async def get_product_reviews(request: Request, body: ReviewRequests):
         body.product_ids,
         "product_id",
         "reviews",
-        lambda pid: store.reviews(pid, body.offset),
+        lambda pid: store.reviews(pid, body.offset, body.limit, sort=body.sort),
     )
 
 
 @router.get("/{product_id}/reviews")
 async def product_reviews(
-    request: Request, product_id: PID, offset: int = Query(0, ge=0, le=100000)
+    request: Request,
+    product_id: PID,
+    offset: Annotated[int, Query(ge=0, le=100000)] = 0,
+    limit: Annotated[int, Query(ge=1, le=MAX_REVIEW_PAGE)] = 10,
+    sort: ReviewSort = DEFAULT_REVIEW_SORT,
 ):
-    """Read up to ten reviews starting at offset. A null next_offset means the last page."""
-    return await request.app.state.store.reviews(product_id, offset)
+    """Read one page starting at offset. Defaults to ten reviews in ASOS relevance order. A null next_offset means the last page."""
+    return await request.app.state.store.reviews(product_id, offset, limit, sort=sort)

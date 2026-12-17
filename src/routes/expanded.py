@@ -3,7 +3,13 @@
 from fastapi import APIRouter, Query, Request
 from fastapi.responses import JSONResponse
 
-from src.schemas import MAX_REVIEWS, PID, ExpandedRequests
+from src.schemas import (
+    DEFAULT_REVIEW_SORT,
+    MAX_REVIEWS,
+    PID,
+    ExpandedRequests,
+    ReviewSort,
+)
 from src.utils.batching import BATCH_RESPONSES, run_many
 
 router = APIRouter()
@@ -19,7 +25,7 @@ async def get_expanded_products(request: Request, body: ExpandedRequests):
         "product_id",
         "expanded",
         lambda pid: store.collect(
-            pid, "expanded", body.max_reviews, resolved=paths.get(pid)
+            pid, "expanded", body.max_reviews, resolved=paths.get(pid), sort=body.sort
         ),
     )
 
@@ -31,7 +37,10 @@ async def expanded_product(
     request: Request,
     product_id: PID,
     max_reviews: int = Query(MAX_REVIEWS, ge=1, le=MAX_REVIEWS),
+    sort: ReviewSort = DEFAULT_REVIEW_SORT,
 ):
     """Include reviews with full details. A failed review request retains the details and returns HTTP 207."""
-    data = await request.app.state.store.collect(product_id, "expanded", max_reviews)
+    data = await request.app.state.store.collect(
+        product_id, "expanded", max_reviews, sort=sort
+    )
     return JSONResponse(data, status_code=207 if data["error"] else 200)

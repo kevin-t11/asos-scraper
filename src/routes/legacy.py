@@ -22,5 +22,7 @@ async def bulk_products(request: Request, body: Bulk):
         body.product_ids,
         "product_id",
         body.mode,
-        lambda pid: store.collect(pid, mode, body.max_reviews, resolved=paths.get(pid)),
+        lambda pid: store.collect(
+            pid, mode, body.max_reviews, resolved=paths.get(pid), sort=body.sort
+        ),
     )

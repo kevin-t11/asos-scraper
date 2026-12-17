@@ -8,6 +8,9 @@ PID = Annotated[str, StringConstraints(pattern=r"^[0-9]{1,12}$")]
 Keyword = Annotated[
     str, StringConstraints(strip_whitespace=True, min_length=1, max_length=150)
 ]
+ReviewSort = Literal["relevance", "recent"]
+DEFAULT_REVIEW_SORT: ReviewSort = "relevance"
+MAX_REVIEW_PAGE = 100
 MAX_REVIEWS = 500
 
 
@@ -47,10 +50,18 @@ class DetailRequests(Products):
 
 
 class ReviewRequests(Products):
+    sort: ReviewSort = DEFAULT_REVIEW_SORT
+    limit: int = Field(
+        default=10,
+        ge=1,
+        le=MAX_REVIEW_PAGE,
+        description="Reviews per product on this page",
+    )
     offset: int = Field(default=0, ge=0, le=100000)
 
 
 class ExpandedRequests(Products):
+    sort: ReviewSort = DEFAULT_REVIEW_SORT
     max_reviews: int = Field(
         default=MAX_REVIEWS,
         ge=1,
@@ -60,6 +71,7 @@ class ExpandedRequests(Products):
 
 
 class Bulk(Products):
+    sort: ReviewSort = DEFAULT_REVIEW_SORT
     product_ids: list[PID] = Field(min_length=2, max_length=20)
     mode: Literal["details", "reviews", "expanded", "enriched"] = "details"
     max_reviews: int = Field(default=10, ge=1, le=MAX_REVIEWS)

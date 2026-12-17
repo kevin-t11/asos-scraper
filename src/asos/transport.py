@@ -14,7 +14,7 @@ from curl_cffi.requests import AsyncSession
 from curl_cffi.requests.exceptions import RequestException
 
 from src.asos.product_stream import request_document
-from src.config import webshare_url
+from src.config import BASE, REVIEWS_PREFIX, webshare_url
 from src.sessions.pool import TransferPool
 from src.sessions.rate_limit import RateLimiter, SharedClock, StartBlocked
 
@@ -36,7 +36,10 @@ def retry_seconds(value):
 class Transport:
     """Schedule every upstream attempt, redirect and fallback on one shared clock."""
 
-    def __init__(self, session, fallback=None, *, rps=None, clock=None):
+    def __init__(
+        self, session, fallback=None, *, direct_reviews=None, rps=None, clock=None
+    ):
+        self.direct_reviews = direct_reviews
         self.fallback = fallback
         self.session = session
         self.pooled = isinstance(session, TransferPool)
@@ -90,7 +93,11 @@ class Transport:
         retry=False,
     ):
         """Follow at most three redirects, validating the origin before each transfer."""
-        session = self.fallback if use_fallback else self.session
+        # Pin every redirect of a review lookup to the selected route.
+        if self.direct_reviews is not None and url.startswith(BASE + REVIEWS_PREFIX):
+            session = self.session if use_fallback else self.direct_reviews
+        else:
+            session = self.fallback if use_fallback else self.session
         for hop in range(4):
             try:
                 parsed = urlsplit(url)
@@ -238,7 +245,12 @@ async def open_transport(clock=None):
         else:
             session = await open_session(primary)
         fallback = await open_session(backup) if backup else None
-        transport = Transport(session, fallback, clock=clock)
+        direct_reviews = None
+        if primary and os.getenv("ASOS_REVIEWS_DIRECT") == "1":
+            direct_reviews = await open_session(None)
+        transport = Transport(
+            session, fallback, direct_reviews=direct_reviews, clock=clock
+        )
         try:
             yield transport
         finally:

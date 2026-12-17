@@ -10,7 +10,7 @@ from curl_cffi.requests.exceptions import Timeout
 
 from src.asos.product_stream import ProductBuffer, request_document
 from src.asos.transport import Transport, connection
-from src.config import BASE
+from src.config import BASE, REVIEWS_PREFIX
 from src.errors import SourceError
 from src.services.products import ProductService
 from src.sessions.rate_limit import StartBlocked
@@ -74,6 +74,52 @@ class Transfers(unittest.IsolatedAsyncioTestCase):
         self.transport = Transport(self.client, rps=20)
         self.store = ProductService(self.transport)
         self.addAsyncCleanup(self.store.close)
+
+    async def test_review_timeout_retries_through_primary_proxy_only(self):
+        direct, backup = AsyncMock(), AsyncMock()
+        direct.get.side_effect = Timeout("Timed out")
+        proxy = self.client
+        proxy.get.return_value = response(REVIEWS_PREFIX + "1")
+        transport = Transport(proxy, backup, direct_reviews=direct, rps=20)
+        store = ProductService(transport)
+        self.addAsyncCleanup(store.close)
+        await store.request(REVIEWS_PREFIX + "1")
+        direct.get.assert_awaited_once()
+        proxy.get.assert_awaited_once()
+        backup.get.assert_not_called()
+        self.assertEqual(transport.stats["proxy_retries"], 1)
+        self.assertEqual(transport.stats["starts"], 2)
+
+    async def test_direct_reviews_leave_other_routes_on_proxy(self):
+        direct = AsyncMock()
+        path = REVIEWS_PREFIX + "1"
+        direct.get.return_value = response(path)
+        self.client.get.return_value = response("/search/")
+        transport = Transport(self.client, direct_reviews=direct, rps=20)
+        await transport.get(BASE + path)
+        await transport.get(BASE + "/search/")
+        self.assertEqual(direct.get.await_args.args[0], BASE + path)
+        self.assertEqual(self.client.get.await_args.args[0], BASE + "/search/")
+        direct.get.assert_awaited_once()
+        self.client.get.assert_awaited_once()
+
+    async def test_review_denial_never_switches_to_proxy(self):
+        direct = AsyncMock()
+        path = REVIEWS_PREFIX + "1"
+        direct.get.return_value = response(path, 429, **{"Retry-After": "30"})
+        transport = Transport(self.client, direct_reviews=direct, rps=20)
+        store = ProductService(transport)
+        self.addAsyncCleanup(store.close)
+        with (
+            self.assertLogs("uvicorn.error.asos", "WARNING"),
+            self.assertRaises(SourceError) as err,
+        ):
+            await store.request(path)
+        self.assertEqual(err.exception.status, 503)
+        with self.assertRaises(StartBlocked):
+            await transport.get(BASE + "/search/")
+        self.client.get.assert_not_called()
+        direct.get.assert_awaited_once()
 
     async def test_redirect_counts_both_bodies(self):
         self.client.get.side_effect = [

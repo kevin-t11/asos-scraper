@@ -14,13 +14,18 @@ from curl_cffi.requests.exceptions import ConnectionError, RequestException, Tim
 
 from src.asos.catalogue import CatalogueRows, compact_product
 from src.asos.transport import Transport
-from src.config import BASE
+from src.config import BASE, REVIEWS_PREFIX
 from src.errors import MissingPrice, SourceError
 from src.parsers.product import datasets, product, stock_path
 from src.parsers.reviews import review_page
 from src.parsers.search import search
+from src.schemas import DEFAULT_REVIEW_SORT, MAX_REVIEW_PAGE, ReviewSort
 from src.sessions.rate_limit import StartBlocked
 
+# Keep up to 1,024 default pages per worker. Larger review pages consume
+# proportionally more of the same budget. Empty pages still take one slot.
+REVIEW_CACHE_BUDGET = 10240
+REVIEW_SORT = {"recent": "submissiontime:desc", "relevance": "relevancy:a1"}
 TRANSIENT_STATUS = {500, 502, 503, 504}
 FORMAT_ERRORS = (
     KeyError,
@@ -38,6 +43,8 @@ class ProductService:
     def __init__(self, session: Transport):
         self.session = session
         self.cache = OrderedDict()
+        self.review_cache = OrderedDict()
+        self.review_weight = 0
         self.pending = {}
         self.paths = OrderedDict()
         self.cache_enabled = os.getenv("ASOS_DISABLE_CACHE") != "1"
@@ -58,10 +65,11 @@ class ProductService:
     async def get(self, path, parser, ttl, key=None):
         """Serve a fresh cache entry or join the outstanding task for this key."""
         key = key or path
-        cached = self.cache.get(key) if self.cache_enabled else None
+        cache = self.review_cache if path.startswith(REVIEWS_PREFIX) else self.cache
+        cached = cache.get(key) if self.cache_enabled else None
         if cached and cached[0] > time.monotonic():
             self.stats["cache_hits"] += 1
-            self.cache.move_to_end(key)
+            cache.move_to_end(key)
             return cached[1]
         if key not in self.pending:
             task = asyncio.create_task(self.load(path, parser, ttl, key))
@@ -84,13 +92,19 @@ class ProductService:
             if path.startswith("/api/product/catalogue/")
             else self.gate
         )
+        direct_review = (
+            path.startswith(REVIEWS_PREFIX) and self.session.direct_reviews is not None
+        )
+        # When opted in, the configured primary proxy backs up direct reviews.
+        backup = direct_review or self.backup
+        timeouts = (10, 10) if direct_review else self.timeouts
         tried = set()
         fallback = False
-        for attempt, timeout in enumerate(self.timeouts):
+        for attempt, timeout in enumerate(timeouts):
             if attempt:
                 self.stats["retry_decisions"] += 1
                 await asyncio.sleep(0.2 * attempt)
-            last = attempt == len(self.timeouts) - 1
+            last = attempt == len(timeouts) - 1
             try:
                 async with gate:
                     response = await self.session.get(
@@ -108,17 +122,17 @@ class ProductService:
                     raise SourceError(
                         "Upstream timeout or connection failure", 504
                     ) from exc
-                fallback = self.backup
+                fallback = backup
                 continue
             except RequestException as exc:
                 dropped = exc.code in (CurlECode.HTTP2, CurlECode.HTTP2_STREAM)
                 if (
-                    self.session.pooled
-                    and not self.backup
+                    (direct_review or (self.session.pooled and not backup))
                     and not last
                     and dropped
                     and not getattr(exc.response, "status_code", 0)
                 ):
+                    fallback = direct_review
                     continue
                 raise SourceError("Upstream transport error") from exc
             self.stats["redirects"] += response.redirect_count
@@ -145,6 +159,17 @@ class ProductService:
         except FORMAT_ERRORS as exc:
             raise SourceError("Unexpected ASOS response format") from exc
         if not ttl or not self.cache_enabled:
+            return value
+        if path.startswith(REVIEWS_PREFIX):
+            previous = self.review_cache.pop(key, None)
+            if previous:
+                self.review_weight -= previous[2]
+            weight = max(10, len(value["reviews"]))
+            self.review_cache[key] = (time.monotonic() + ttl, value, weight)
+            self.review_weight += weight
+            while self.review_weight > REVIEW_CACHE_BUDGET:
+                _, evicted = self.review_cache.popitem(last=False)
+                self.review_weight -= evicted[2]
             return value
         self.cache[key] = (time.monotonic() + ttl, value)
         self.cache.move_to_end(key)
@@ -222,25 +247,29 @@ class ProductService:
         self.remember(pid, result[0]["url"])
         return result
 
-    async def reviews(self, pid, offset):
-        """Request a ten-review page at an absolute offset."""
+    async def reviews(
+        self, pid, offset, limit=10, *, sort: ReviewSort = DEFAULT_REVIEW_SORT
+    ):
+        """Request one review page at an absolute offset."""
         query = urlencode(
             {
                 "offset": offset,
-                "limit": 10,
+                "limit": limit,
                 "include": "Products",
                 "store": "COM",
                 "lang": "en-GB",
                 "filteredStats": "reviews",
-                "sort": "relevancy:a1",
+                "sort": REVIEW_SORT[sort],
             }
         )
-        path = "/api/product/reviews/v1/products/" + pid + "?" + query
+        path = REVIEWS_PREFIX + pid + "?" + query
         return await self.get(
-            path, lambda r: review_page(json.loads(r.content), pid, offset), 120
+            path, lambda r: review_page(json.loads(r.content), pid, offset, limit), 120
         )
 
-    async def collect(self, pid, mode, limit, resolved=None):
+    async def collect(
+        self, pid, mode, limit, resolved=None, *, sort: ReviewSort = DEFAULT_REVIEW_SORT
+    ):
         """Combine details and reviews while retaining partial pagination errors."""
         if mode == "details":
             return (await self.details(pid, resolved))[0]
@@ -248,12 +277,18 @@ class ProductService:
         rows = []
         total = None
         if mode == "expanded":
-            details, rows = await self.details(pid, resolved)
+            details, embedded = await self.details(pid, resolved)
+            # Page previews are relevance-ranked. Mixing them into chronological
+            # pages would skip the newest reviews and corrupt continuation offsets.
+            if sort == "relevance":
+                rows = embedded
             result["details"] = details
             total = details["review_count"]
         if total is None or (total and not rows):
             try:
-                first = await self.reviews(pid, 0)
+                first = await self.reviews(
+                    pid, 0, min(limit, MAX_REVIEW_PAGE), sort=sort
+                )
             except SourceError as exc:
                 if mode != "expanded":
                     raise
@@ -272,9 +307,15 @@ class ProductService:
         unique = {r["review_id"]: r for r in rows}
         error = "Duplicate or missing reviews" if len(unique) != offset else None
         while offset < target and not error:
-            offsets = range(offset, min(offset + 30, target), 10)
+            offsets = range(
+                offset, min(offset + 3 * MAX_REVIEW_PAGE, target), MAX_REVIEW_PAGE
+            )
             pages = await asyncio.gather(
-                *(self.reviews(pid, i) for i in offsets), return_exceptions=True
+                *(
+                    self.reviews(pid, i, min(MAX_REVIEW_PAGE, target - i), sort=sort)
+                    for i in offsets
+                ),
+                return_exceptions=True,
             )
             for pg in pages:
                 if isinstance(pg, SourceError):

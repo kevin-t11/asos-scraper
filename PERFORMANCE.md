@@ -1,6 +1,28 @@
 # ASOS UK scraper performance
 
-## Live test on 17 December 2026
+## Review benchmark on 17 December 2026
+
+The first test used 1,000 distinct UK product IDs, one in-process FastAPI worker and 50 POSTs to `/asos/v1/product/reviews` in groups of 20 IDs. Up to three POSTs ran concurrently. Each requested the first page in default ASOS relevance order with up to ten reviews per product. The same 20 starts/s ceiling applied throughout. Times include parsing and gzip responses and exclude the client network hop. Each row is a single run. P95 measures the 50 individual batch durations, including rate-limit queue time.
+
+| Route and cache state | Wall time | Batch p95 | Upstream starts | Downloaded body bytes | Proxy traffic, both directions | Valid products |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Webshare, cache off | 52.09 s | 3.63 s | 1,000 | 2,501,724 | 3,248,792 B | 1,000 |
+| Direct with Webshare backup, cache off | 51.80 s | 3.95 s | 1,000 | 2,501,726 | 0 B | 1,000 |
+| Direct reviews, empty cache | 51.77 s | 3.54 s | 1,000 | 2,501,726 | 0 B | 1,000 |
+| Immediate repeat on that worker | 0.132 s | 0.017 s | 0 | 0 | 0 B | 1,000 |
+
+A valid page had the requested product ID, correct offset and next offset, expected count, unique review IDs within the page and ratings from 1 to 5. There were 117 valid empty pages. The other 883 returned 6,064 entries including 4,301 with text. Related products may share reviews. All product totals matched across the two cache-disabled runs. The ordered review IDs matched on 998 pages. Relevance order can change between requests. No live benchmark transfer needed a retry. A separate injected timeout recovered on a single real proxy request.
+
+The second test fetched 1,000 unique reviews for a single product with ten GETs of 100 entries. The first page ran alone, followed by up to three concurrent requests with increasing offsets. It took 3.53 s direct and 6.89 s via Webshare with caching disabled. Both routes downloaded 389,670 body bytes. The proxy run used 418,347 bytes including uploads and tunnel overhead.
+
+### Reducing review time and cost
+
+- One fresh first page for each of 1,000 IDs requires 1,000 upstream starts. The current clock spaces these over at least 50.45 seconds at 20 starts/s. Direct access saved proxy traffic but barely changed that limit.
+- For complete histories, use `limit=100` and follow each `next_offset` separately. Based on the reported totals, fetching all pages for this sample would take approximately 2,472 starts at 100 per page versus 16,803 at ten, including the empty products. These are estimates assuming stable totals and full pages.
+- For repeated lookups, a 120-second worker-local cache avoids transfers when the ID, offset, limit and sort match. The budget is 10,240 reviews with a minimum charge of ten slots per page. Large pages and other traffic can evict entries before expiry.
+- Enable `ASOS_REVIEWS_DIRECT=1` with a primary proxy configured to try direct access first for review API calls. This includes the additional review calls made by expanded lookups. Product pages still use the configured primary route. Access restrictions never trigger a proxy switch.
+
+## Product details benchmark on 17 December 2026
 
 One UK search sample supplied 1,000 distinct product IDs across multiple categories. Each mode received the same ordered IDs in a single FastAPI POST. The test used one worker, fresh HTTP sessions for each mode, the same Webshare datacenter proxy, a shared cap of 20 upstream starts per second, streaming enabled and completed caches disabled. Timings include the upstream calls, parsing and in-process gzip API response. They exclude the client network hop, discovery and separate diagnostics. These are individual observations, not latency percentiles.
 

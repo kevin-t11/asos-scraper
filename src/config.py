@@ -8,6 +8,7 @@ from dotenv import load_dotenv
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 BASE = "https://www.asos.com"
+REVIEWS_PREFIX = "/api/product/reviews/v1/products/"
 BATCH_SIZE = 100
 
 
