@@ -24,7 +24,13 @@ def review_page(data, pid, offset):
     """Verify the result count and product ownership before computing the next offset."""
     total = data["totalResults"]
     items = [review(r, pid) for r in data["results"]]
-    if not isinstance(total, int) or total < 0 or (not items and offset < total):
+    if (
+        type(total) is not int
+        or total < 0
+        or data.get("offset", offset) != offset
+        or len(items) > min(10, max(0, total - offset))
+        or (not items and offset < total)
+    ):
         raise SourceError("Inconsistent reviews response")
     if not data.get("familyGroupReviewsIncluded") and any(
         r["product_id"] != pid for r in items

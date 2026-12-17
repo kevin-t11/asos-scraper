@@ -11,7 +11,7 @@ Use **search** to discover product IDs, **details** to check price and availabil
 | GET | `/asos/v1/product/search` | `q`, optional `page` | [One search page](#search) |
 | POST | `/asos/v1/product/search` | 1–20 `keywords`, optional `page` | [One page per keyword](#search) |
 | GET | `/asos/v1/product/{product_id}/details` | One ID in the path | [Full details](#details) |
-| POST | `/asos/v1/product/details` | 1 or more `product_ids`, optional `view`, `country`, `currency` | [Full or compact details per ID](#details) |
+| POST | `/asos/v1/product/details` | 1 or more `product_ids`, optional `view`, `country`, `currency` | [Full, compact or stock-only details per ID](#details) |
 | GET | `/asos/v1/product/{product_id}/reviews` | One ID, optional `offset` | [One review page](#reviews) |
 | POST | `/asos/v1/product/reviews` | 1–20 `product_ids`, optional `offset` | [One review page per ID](#reviews) |
 | GET | `/asos/v1/product/{product_id}/expanded` | One ID, optional `max_reviews` | [Full details with reviews](#expanded) |
@@ -81,16 +81,23 @@ curl --compressed "$BASE/details" -H 'Content-Type: application/json' \
 
 curl --compressed "$BASE/details" -H 'Content-Type: application/json' \
   -d '{"product_ids":[211638467],"view":"compact"}'
+
+curl --compressed "$BASE/details" -H 'Content-Type: application/json' \
+  -d '{"product_ids":[211638467,204887432],"view":"stock"}'
 ```
 
 | POST field | Required | Values and defaults |
 | --- | --- | --- |
 | `product_ids` | Yes | Nonempty array. The API sets no fixed maximum for details. |
-| `view` | No | `full` (default) or `compact` |
+| `view` | No | `full` (default), `compact` or `stock` |
 | `country` | No | `GB` only, the default |
 | `currency` | No | `GBP` only, the default |
 
 ### Choosing a view
+
+**Use `"view":"stock"` for repeat checks of known IDs.** This view requests inventory directly and returns `mode: "stock"`. Each successful item contains `product_id`, `price`, `previous_price`, `discount_percentage`, `currency`, `in_stock` and the same `variants` array as compact. Missing inventory produces a per-item 502 because the inventory response alone cannot confirm the product is absent. A product with `in_stock: false` and a valid price is a successful lookup.
+
+Use one of the other views when you also need product metadata.
 
 | | Full | Compact |
 | --- | --- | --- |
@@ -101,7 +108,7 @@ curl --compressed "$BASE/details" -H 'Content-Type: application/json' \
 | Colour and images | Colour per variant and storefront image data | Top-level `colour` and image entries with `url`, `colour`, `is_primary` |
 | Description and ratings | Included when available | Omitted |
 
-For large arrays, full lookups resolve URLs in groups of up to 100 and then fetch individual product pages. Compact lookups use catalogue and stock data in groups of 10. These are internal group sizes. You can send 1,000 IDs in a single details POST.
+For large arrays, full lookups resolve URLs in groups of up to 100 and then fetch individual product pages. Compact looks up summaries in groups of up to 100, then requests inventory for matched products. Both compact and stock limit each inventory request to 100 IDs. These are internal group sizes. You can send 1,000 IDs in a single details POST.
 
 **Example full GET response** · Full POST adds `"country": "GB"` inside each successful data object.
 
@@ -135,6 +142,8 @@ For large arrays, full lookups resolve URLs in groups of up to 100 and then fetc
   "review_count": 2
 }
 ```
+
+When ASOS lists a size without a stock flag, full details include `missing_inventory_variant_ids` with the affected IDs. An unknown `in_stock` value is `null`. Only `false` means sold out. Compact and stock contain only variants supplied by the inventory endpoint.
 
 Full details also expose `product_type`, `gender`, `fit`, `country_of_manufacture`, `brand_description`, `size_and_fit`, `care`, `size_guide`, `media`, `categories`, `rating_distribution`, `sub_ratings` and `review_summary`. Optional values may be `null`. Use [expanded](#expanded) for individual review text.
 
@@ -257,7 +266,7 @@ Here the request succeeded and stopped at `max_reviews=1`. To continue without f
 | --- | --- |
 | `complete: true` | All reported reviews were collected, including when there are zero reviews. |
 | `complete: false`, `error: null` | The requested limit was reached. Use `next_offset` for more reviews. |
-| `error` contains a message | A later page failed, changed or contained duplicates. Keep the available data and check review IDs when resuming. |
+| `error` contains a message | A review request failed, changed or contained duplicates. Keep the available details. If the first review request fails, `total_reviews` can be null. Resume at `next_offset` when present. It counts consumed positions, including duplicate reviews. |
 
 ## Batch results
 

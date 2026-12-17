@@ -16,7 +16,18 @@ def index_rows(response, field):
     rows = json.loads(response.content)
     if not isinstance(rows, list):
         raise SourceError("Unexpected catalogue format")
-    return {str(row[field]): row for row in rows}
+    indexed = {}
+    for row in rows:
+        if not isinstance(row, dict) or type(row.get(field)) not in (str, int):
+            continue
+        pid = str(row[field])
+        if pid in indexed:
+            indexed[pid] = SourceError("Ambiguous catalogue row")
+        else:
+            indexed[pid] = row
+    if rows and not indexed:
+        raise SourceError("Unexpected catalogue format")
+    return indexed
 
 
 class CatalogueRows:
@@ -30,7 +41,7 @@ class CatalogueRows:
         self.tasks = set()
 
     async def read(self, kind, ids):
-        """Share overlapping lookups and return only rows the catalogue supplied."""
+        """Return rows or SourceErrors by ID. Omit products absent from the response."""
         now = time.monotonic()
         rows = {}
         waiting = {}
@@ -59,20 +70,25 @@ class CatalogueRows:
                 *(asyncio.shield(f) for f in waiting.values())
             )
             for pid, result in zip(waiting, results):
-                if isinstance(result, Exception):
-                    raise result
                 rows[pid] = result
         return {pid: r for pid, r in rows.items() if r is not None}
 
     async def dispatch(self, kind):
-        """Combine requests arriving within two milliseconds into batches of up to 100."""
+        """Merge concurrent callers, enforcing the endpoint limit after merging."""
         queue = self.queues[kind]
         try:
             await asyncio.sleep(0.002)
             self.queues[kind] = {}
             ids = list(queue)
-            for i in range(0, len(ids), BATCH_SIZE):
-                await self.fetch_rows(kind, ids[i : i + BATCH_SIZE])
+            batches = (ids[i : i + BATCH_SIZE] for i in range(0, len(ids), BATCH_SIZE))
+
+            async def consume():
+                for batch in batches:
+                    await self.fetch_rows(kind, batch)
+
+            async with asyncio.TaskGroup() as tasks:
+                for _ in range(min(4, (len(ids) + BATCH_SIZE - 1) // BATCH_SIZE)):
+                    tasks.create_task(consume())
         finally:
             if self.queues[kind] is queue:
                 self.queues[kind] = {}
@@ -103,7 +119,15 @@ class CatalogueRows:
         for pid in ids:
             key = (kind, pid)
             row = rows.get(pid)
-            if self.store.cache_enabled:
+            if kind == "stock" and isinstance(row, dict):
+                # Cache only the projected, validated inventory. Both views use it.
+                try:
+                    row = stock_product(pid, row)
+                except SourceError as exc:
+                    row = exc
+                except (KeyError, TypeError, AttributeError, ValueError):
+                    row = SourceError("Unexpected inventory format")
+            if self.store.cache_enabled and not isinstance(row, SourceError):
                 self.cache[key] = (now + (ttl if row is not None else 3), row)
                 self.cache.move_to_end(key)
                 if len(self.cache) > 2048:
@@ -111,20 +135,12 @@ class CatalogueRows:
             self.pending.pop(key).set_result(row)
 
 
-async def fetch_batch(store, ids, need_stock):
-    """Resolve product URLs, optionally fetching inventory for matched IDs."""
-    cards = await store.catalogue.read("summary", ids)
-    for pid, row in cards.items():
-        if isinstance(row.get("pdpUrl"), str):
-            store.remember(pid, row["pdpUrl"])
-    stock = await store.catalogue.read("stock", cards) if need_stock and cards else {}
-    return cards, stock
-
-
-def compact_product(pid, card, stock):
+def compact_product(pid, card, inventory):
     """Require matching catalogue and inventory records with a GBP price."""
-    if not card or str(card.get("id")) != pid or not card.get("name"):
+    if not card:
         raise SourceError("Product absent from summary", 404)
+    if str(card.get("id")) != pid or not card.get("name"):
+        raise SourceError("Incomplete product summary")
     images = []
     for image in card.get("images") or []:
         src = image.get("url")
@@ -151,8 +167,14 @@ def compact_product(pid, card, stock):
         "colour": card.get("colour")
         or next((x["colour"] for x in images if x["is_primary"]), None),
     }
-    if not stock or str(stock.get("productId")) != pid:
+    if inventory is None:
         raise SourceError("No matching inventory for this product")
+    data.update(inventory)
+    return data
+
+
+def stock_product(pid, stock):
+    """Project a stock response without fetching product metadata."""
     price = stock.get("productPrice") or {}
     current = (price.get("current") or {}).get("value")
     if (
@@ -161,13 +183,14 @@ def compact_product(pid, card, stock):
         or not isinstance(stock.get("isInStock"), bool)
     ):
         raise SourceError("Incomplete UK price or stock")
-    data.update(
-        price=current,
-        previous_price=(price.get("previous") or {}).get("value"),
-        discount_percentage=price.get("discountPercentage"),
-        currency=price["currency"],
-        in_stock=stock["isInStock"],
-        variants=[
+    return {
+        "product_id": pid,
+        "price": current,
+        "previous_price": (price.get("previous") or {}).get("value"),
+        "discount_percentage": price.get("discountPercentage"),
+        "currency": price["currency"],
+        "in_stock": stock["isInStock"],
+        "variants": [
             {
                 "variant_id": str(v["id"]),
                 "in_stock": v.get("isInStock"),
@@ -178,5 +201,4 @@ def compact_product(pid, card, stock):
             for v in stock.get("variants") or []
             if v.get("id") is not None
         ],
-    )
-    return data
+    }

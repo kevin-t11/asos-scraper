@@ -3,3 +3,6 @@ __pycache__/
 *.pyc
 .env
 .ruff_cache/
+
+# Local benchmark inputs and reports
+.bench/

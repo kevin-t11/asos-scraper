@@ -9,7 +9,6 @@ from dotenv import load_dotenv
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 BASE = "https://www.asos.com"
 BATCH_SIZE = 100
-COMPACT_BATCH_SIZE = 10
 
 
 def load_environment():

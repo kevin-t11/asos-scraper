@@ -19,7 +19,7 @@ from src.sessions.pool import TransferPool
 from src.sessions.rate_limit import RateLimiter, SharedClock, StartBlocked
 
 DENIAL_STATUSES = {401, 403, 429, 451}
-logger = logging.getLogger(__name__)
+logger = logging.getLogger("uvicorn.error.asos")
 
 
 def retry_seconds(value):
@@ -72,6 +72,14 @@ class Transport:
         logger.warning("Upstream requests paused %s", self.first_restriction)
         logger.debug("Recent upstream attempts %s", self.events)
 
+    def record_transfer(self, kind, response):
+        """Count curl body bytes on every hop, including partial transfers."""
+        size = getattr(response, "download_size", 0) or 0
+        self.stats["download_bytes"] += size
+        self.stats[kind + "_bytes"] += size
+        if response is not None:
+            self.stats[f"http_{response.status_code}"] += 1
+
     async def get(
         self,
         url,
@@ -84,7 +92,10 @@ class Transport:
         """Follow at most three redirects, validating the origin before each transfer."""
         session = self.fallback if use_fallback else self.session
         for hop in range(4):
-            parsed = urlsplit(url)
+            try:
+                parsed = urlsplit(url)
+            except ValueError as exc:
+                raise RequestException("Invalid upstream URL") from exc
             if parsed.netloc != "www.asos.com" or parsed.scheme != "https":
                 raise RequestException("Unexpected origin")
             path = parsed.path
@@ -93,8 +104,14 @@ class Transport:
                 kind = "id"
             elif path.endswith("/summaries"):
                 kind = "summary"
+            elif path.endswith("/stockprice"):
+                kind = "stock"
+            elif path.startswith("/api/product/reviews/"):
+                kind = "reviews"
+            elif path.startswith("/search/"):
+                kind = "search"
             else:
-                kind = resource if path.startswith("/api/") else "page"
+                kind = "page"
             event = {
                 "monotonic": await self.limiter.start(),
                 "resource": resource,
@@ -102,6 +119,8 @@ class Transport:
                 "fallback": use_fallback,
             }
             self.events.append(event)
+            self.stats["starts"] += 1
+            self.stats[kind + "_starts"] += 1
             if hop == 0:
                 self.stats["requests"] += 1
                 if retry:
@@ -117,19 +136,26 @@ class Transport:
                 else:
                     r = await self.transfer(session, url, path, transfer_timeout)
             except RequestException as exc:
-                # A response that failed mid-stream may still carry a denial.
-                if getattr(exc.response, "status_code", None) in DENIAL_STATUSES:
-                    self.restrict(
-                        f"Access restriction HTTP {exc.response.status_code}",
-                        event,
-                        exc.response,
-                    )
-                    raise StartBlocked(self.stop) from exc
+                self.stats["transfer_errors"] += 1
+                self.record_transfer(kind, exc.response)
+                # A response that failed mid-stream may still carry a cooldown.
+                if exc.response is not None:
+                    self.check_access(exc.response, event)
+                    if self.stop:
+                        raise StartBlocked(self.stop) from exc
+                    if exc.response.status_code == 503 and exc.response.headers.get(
+                        "retry-after"
+                    ):
+                        raise StartBlocked("Upstream Retry-After in effect") from exc
                 raise
+            self.record_transfer(kind, r)
             event["status"] = r.status_code
             self.check_access(r, event)
             if r.status_code in (301, 302, 303, 307, 308) and r.headers.get("location"):
-                url = urljoin(url, r.headers["location"])
+                try:
+                    url = urljoin(url, r.headers["location"])
+                except ValueError as exc:
+                    raise RequestException("Invalid upstream redirect") from exc
                 continue
             r.redirect_count = hop
             return r
@@ -151,7 +177,9 @@ class Transport:
             "accept_encoding": "gzip, deflate, br, zstd",
         }
         if self.stream_pages and not api and "/prd/" in path:
-            response, _ = await request_document(session, url, **options)
+            response, stopped = await request_document(session, url, **options)
+            if stopped:
+                self.stats["stream_stops"] += 1
             return response
         return await session.get(url, **options)
 
@@ -163,10 +191,13 @@ class Transport:
             delay = retry_seconds(r.headers["retry-after"])
             self.clock.pause(seconds=delay)
         if r.status_code == 200 and (
-            b"<title>Access Denied" in r.content[:4096] or "captcha" in r.url.lower()
+            re.search(
+                rb"<title[^>]*>\s*Access Denied\b", r.content[:4096], re.IGNORECASE
+            )
+            or "captcha" in urlsplit(r.url).path.lower()
         ):
             self.restrict("Access restriction page", event, r)
-            raise RequestException(self.stop)
+            raise StartBlocked(self.stop)
 
 
 def connection(proxy, lifetime=None):

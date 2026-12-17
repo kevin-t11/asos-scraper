@@ -1,5 +1,7 @@
 """Fetch full or compact product details."""
 
+from functools import partial
+
 from fastapi import APIRouter, Request
 
 from src.schemas import PID, DetailRequests
@@ -10,11 +12,15 @@ router = APIRouter()
 
 @router.post("/details", responses=BATCH_RESPONSES)
 async def get_product_details(request: Request, body: DetailRequests):
-    """Look up IDs in order. Full includes page attributes and sizes. Compact uses catalogue and stock data only."""
+    """Look up IDs in order. Choose full details, compact catalogue data or price and inventory only."""
     store = request.app.state.store
-    if body.view == "compact":
-        lookup = await store.prepare_compact(body.product_ids)
-        return await run_many(body.product_ids, "product_id", "compact", lookup)
+    if body.view in ("compact", "stock"):
+        return await run_many(
+            body.product_ids,
+            "product_id",
+            body.view,
+            prepare=partial(store.prepare_compact, stock_only=body.view == "stock"),
+        )
     return await run_many(
         body.product_ids, "product_id", "details", prepare=store.prepare_full
     )
