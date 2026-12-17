@@ -35,7 +35,7 @@ async def lifespan(app):
 
 app = FastAPI(
     title="ASOS UK Products",
-    version="1.9.0",
+    version="1.10.0",
     description="UK storefront • GBP. POST accepts arrays and preserves input order. Check each item when the response status is 207.",
     lifespan=lifespan,
 )

@@ -35,9 +35,11 @@ Use [the smallest view that contains the fields you need](API.md#choosing-a-view
 | Also names, brands, images and product URLs | `compact` | 1 summary call and 1 inventory call |
 | Also sizes, descriptions and ratings | `full` | 1 summary call and 100 product pages |
 
-These estimates assume complete responses, fresh URLs and no redirects or retries. For review samples, set `max_reviews` explicitly on expanded requests. The default of 500 can require up to 50 ten-review calls per product when no reviews are embedded.
+These estimates assume complete responses, fresh URLs and no redirects or retries. For review samples, set `max_reviews` explicitly on expanded requests. Reviews and expanded results default to ASOS relevance order, which lets expanded requests reuse embedded reviews. Set `sort=recent` for newest first. Expanded requests fetch up to 100 reviews per upstream page. For feedback alone, [request reviews directly](API.md#reviews) with `limit=100` to skip the product page.
 
-If your freshness requirements allow, use `ASOS_DISABLE_CACHE=0`. Stock rows are reusable for 30 seconds, summaries and full details for 60 seconds, and review pages for 120 seconds. A single worker gives repeated requests the best chance of hitting the same cache. All workers already share the same start budget.
+To use the configured primary proxy only as a network fallback for review API requests, set `ASOS_REVIEWS_DIRECT=1`. Review calls then use the server's own IP first. Search, product pages and catalogue lookups keep their usual routing. A denial or rate limit still pauses all routes.
+
+If your freshness requirements allow, use `ASOS_DISABLE_CACHE=0`. Stock rows are reusable for 30 seconds, summaries and full details for 60 seconds, and review pages for 120 seconds. Each worker caches up to 1,024 ten-review pages separately from product data. Larger pages use more slots. A single worker gives repeated requests the best chance of hitting the same cache. All workers already share the same start budget.
 
 For large jobs, split inputs into manageable batches and retry only failed IDs after resolving the cause. The service buffers the entire ordered response. Apply request size limits and timeouts at the gateway appropriate to the chosen view and upstream rate.
 
@@ -74,6 +76,7 @@ For one worker, use `python app.py --workers 1` or `python -m uvicorn app:app --
 | `ASOS_DISABLE_CACHE` | `0` | Set to `1` to disable reuse of completed results and URLs. Concurrent identical lookups still share work. |
 | `ASOS_STREAM_PAGES` | `1` | Stop downloading when all five product datasets are present and valid. Set to `0` for the entire page. |
 | `ASOS_PROXY_URL` | unset | Fixed Webshare HTTP(S) proxy at `p.webshare.io`. Defaults to direct access. |
+| `ASOS_REVIEWS_DIRECT` | `0` | Set to `1` to request reviews directly and use `ASOS_PROXY_URL` for one retry after a timeout, connection failure or dropped HTTP/2 stream without a response. |
 | `ASOS_POOL` | `1` | Use separate page and catalogue connections with a primary proxy. |
 | `ASOS_FALLBACK_PROXY_URL` | unset | Fixed Webshare backup for timeouts and connection failures only. |
 

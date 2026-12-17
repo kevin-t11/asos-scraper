@@ -12,10 +12,10 @@ Use **search** to discover product IDs, **details** to check price and availabil
 | POST | `/asos/v1/product/search` | 1–20 `keywords`, optional `page` | [One page per keyword](#search) |
 | GET | `/asos/v1/product/{product_id}/details` | One ID in the path | [Full details](#details) |
 | POST | `/asos/v1/product/details` | 1 or more `product_ids`, optional `view`, `country`, `currency` | [Full, compact or stock-only details per ID](#details) |
-| GET | `/asos/v1/product/{product_id}/reviews` | One ID, optional `offset` | [One review page](#reviews) |
-| POST | `/asos/v1/product/reviews` | 1–20 `product_ids`, optional `offset` | [One review page per ID](#reviews) |
-| GET | `/asos/v1/product/{product_id}/expanded` | One ID, optional `max_reviews` | [Full details with reviews](#expanded) |
-| POST | `/asos/v1/product/expanded` | 1–20 `product_ids`, optional `max_reviews` | [Full details with reviews per ID](#expanded) |
+| GET | `/asos/v1/product/{product_id}/reviews` | One ID, optional `offset`, `limit` and `sort` | [One review page](#reviews) |
+| POST | `/asos/v1/product/reviews` | 1–20 `product_ids`, optional `offset`, `limit` and `sort` | [One review page per ID](#reviews) |
+| GET | `/asos/v1/product/{product_id}/expanded` | One ID, optional `max_reviews` and `sort` | [Full details with reviews](#expanded) |
+| POST | `/asos/v1/product/expanded` | 1–20 `product_ids`, optional `max_reviews` and `sort` | [Full details with reviews per ID](#expanded) |
 
 ## Making requests
 
@@ -183,13 +183,15 @@ Full details also expose `product_type`, `gender`, `fit`, `country_of_manufactur
 
 ## Reviews
 
-Returns up to 10 reviews per product. `offset` is the number of reviews to skip, starting at 0. It defaults to 0 and accepts 0–100,000. POST accepts 1–20 IDs and applies the same offset to each.
+Request a page of customer reviews without downloading product details. The default page size is 10. Set `limit` to 1–100 per product. The `offset` is the number of reviews to skip, defaults to 0 and accepts 0–100,000. POST accepts 1–20 IDs and applies the same settings to each product.
+
+Omit `sort` or use `sort=relevance` for the default ASOS ranking. Set `sort=recent` for newest submissions first. The storefront orders the entire listing before applying the offset and limit. Keep the same sort when following `next_offset`. New reviews can shift offsets between calls, so deduplicate by `review_id` during long exports.
 
 ```sh
-curl --compressed "$BASE/211638467/reviews?offset=0"
+curl --compressed "$BASE/202915566/reviews?offset=0&limit=100"
 
 curl --compressed "$BASE/reviews" -H 'Content-Type: application/json' \
-  -d '{"product_ids":["211638467","204887432"],"offset":0}'
+  -d '{"product_ids":["202915566","209751496"],"offset":0,"limit":25,"sort":"recent"}'
 ```
 
 **Example GET response** · Optional review fields may be null.
@@ -229,15 +231,25 @@ curl --compressed "$BASE/reviews" -H 'Content-Type: application/json' \
   ],
   "family_reviews": false,
   "summary": null,
+  "statistics": {
+    "average_rating": 4.5,
+    "rating_distribution": null,
+    "recommended_count": 1,
+    "not_recommended_count": 0,
+    "ratings_only_count": 0,
+    "sub_ratings": null
+  },
   "next_offset": null
 }
 ```
+
+The optional `statistics` object covers the requested product and can be null. Reviews also include `rating_range`, `ratings_only`, `secondary_ratings` (such as size, comfort and quality), `colour`, `videos` and `syndicated` when available. A star-only rating can have null title and text.
 
 Follow each product’s `next_offset` until it is `null`. For example, if a page returns `next_offset: 10`, request `/211638467/reviews?offset=10`. Products can finish at different times. When `family_reviews` is true, a review may carry a related product’s ID.
 
 ## Expanded
 
-Returns full details plus individual reviews. `max_reviews` limits the number of reviews **per product**. It accepts 1–500 and defaults to 500. POST accepts 1–20 IDs. Set a smaller limit when you only need a sample.
+Returns full details plus individual reviews. The default is ASOS relevance order. Set `sort=recent` for newest first. Recent sorting fetches reviews from the reviews endpoint because the page preview uses relevance order. `max_reviews` limits the number of reviews **per product**. It accepts 1–500 and defaults to 500. POST accepts 1–20 IDs. Set a smaller limit when you only need a sample.
 
 ```sh
 curl --compressed "$BASE/211638467/expanded?max_reviews=1"
@@ -313,4 +325,4 @@ A failed single lookup returns an object such as `{"error":"Resource not found"}
 
 ## Compatibility
 
-Existing clients can use the older `/v1/asos/products` prefix and GET `/{product_id}/enriched` as an alias for expanded. POST `/bulk` accepts 2–20 `product_ids`, `mode` of `details` (default), `reviews`, `expanded` or `enriched`, and `max_reviews` of 1–500 (default 10). For new integrations, use the operation-specific POST routes in the [endpoint table](#endpoints).
+Existing clients can use the older `/v1/asos/products` prefix and GET `/{product_id}/enriched` as an alias for expanded. POST `/bulk` accepts 2–20 `product_ids`, `mode` of `details` (default), `reviews`, `expanded` or `enriched`, `max_reviews` of 1–500 (default 10), and `sort` of `relevance` (default) or `recent` for modes that return reviews. For new integrations, use the operation-specific POST routes in the [endpoint table](#endpoints).
