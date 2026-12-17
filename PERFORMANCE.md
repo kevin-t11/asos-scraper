@@ -2,7 +2,7 @@
 
 ## Review benchmark on 17 December 2026
 
-The first test used 1,000 distinct UK product IDs, one in-process FastAPI worker and 50 POSTs to `/asos/v1/product/reviews` in groups of 20 IDs. Up to three POSTs ran concurrently. Each requested the first page in default ASOS relevance order with up to ten reviews per product. The same 20 starts/s ceiling applied throughout. Times include parsing and gzip responses and exclude the client network hop. Each row is a single run. P95 measures the 50 individual batch durations, including rate-limit queue time.
+The first test used 1,000 distinct UK product IDs, one in-process FastAPI worker and 50 POSTs to `/asos/v1/product/reviews` in groups of 20 IDs. Up to three POSTs ran concurrently. Each requested the first page in default ASOS relevance order with up to ten reviews per product. Use `max_reviews=10` to reproduce that request size. The current default is 25. The same 20 starts/s ceiling applied throughout. Times include parsing and gzip responses and exclude the client network hop. Each row is a single run. P95 measures the 50 individual batch durations, including rate-limit queue time.
 
 | Route and cache state | Wall time | Batch p95 | Upstream starts | Downloaded body bytes | Proxy traffic, both directions | Valid products |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -13,12 +13,16 @@ The first test used 1,000 distinct UK product IDs, one in-process FastAPI worker
 
 A valid page had the requested product ID, correct offset and next offset, expected count, unique review IDs within the page and ratings from 1 to 5. There were 117 valid empty pages. The other 883 returned 6,064 entries including 4,301 with text. Related products may share reviews. All product totals matched across the two cache-disabled runs. The ordered review IDs matched on 998 pages. Relevance order can change between requests. No live benchmark transfer needed a retry. A separate injected timeout recovered on a single real proxy request.
 
-The second test fetched 1,000 unique reviews for a single product with ten GETs of 100 entries. The first page ran alone, followed by up to three concurrent requests with increasing offsets. It took 3.53 s direct and 6.89 s via Webshare with caching disabled. Both routes downloaded 389,670 body bytes. The proxy run used 418,347 bytes including uploads and tunnel overhead.
+A follow-up run used `max_reviews=100` on the same 1,000 IDs with caching disabled, direct review requests and Webshare on standby. All 50 batches returned HTTP 200 in **51.94 seconds** (batch p95 3.79 seconds). All 1,000 products passed validation. The 1,000 upstream calls downloaded 5,716,023 body bytes and used zero proxy bytes. The compressed API responses totaled 2,698,441 bytes.
+
+The run returned 19,609 reviews, including 15,231 with text. There were 114 products with no reviews and 91 with more than 100. The remaining 795 had 1–100 reviews. Reported totals changed for 34 IDs between runs. The larger sample required the same number of upstream calls as the ten-review run.
+
+A separate test fetched 1,000 unique reviews for a single product with ten GETs of 100 entries. The first page ran alone, followed by up to three concurrent requests with increasing offsets. It took 3.53 s direct and 6.89 s via Webshare with caching disabled. Both routes downloaded 389,670 body bytes. The proxy run used 418,347 bytes including uploads and tunnel overhead.
 
 ### Reducing review time and cost
 
 - One fresh first page for each of 1,000 IDs requires 1,000 upstream starts. The current clock spaces these over at least 50.45 seconds at 20 starts/s. Direct access saved proxy traffic but barely changed that limit.
-- For complete histories, use `limit=100` and follow each `next_offset` separately. Based on the reported totals, fetching all pages for this sample would take approximately 2,472 starts at 100 per page versus 16,803 at ten, including the empty products. These are estimates assuming stable totals and full pages.
+- For complete histories, use `max_reviews=all` or use `max_reviews=100` and follow each `next_offset` separately. Based on the reported totals, fetching all pages for this sample would take approximately 2,472 starts at 100 per page versus 16,803 at ten, including the empty products. These are estimates assuming stable totals and full pages.
 - For repeated lookups, a 120-second worker-local cache avoids transfers when the ID, offset, limit and sort match. The budget is 10,240 reviews with a minimum charge of ten slots per page. Large pages and other traffic can evict entries before expiry.
 - Enable `ASOS_REVIEWS_DIRECT=1` with a primary proxy configured to try direct access first for review API calls. This includes the additional review calls made by expanded lookups. Product pages still use the configured primary route. Access restrictions never trigger a proxy switch.
 
@@ -58,6 +62,14 @@ The baseline is commit `fd2d7f0`. Each measurement starts with a new service and
 The latency run uses the existing limiter at 20 starts per second, a fixed 100 ms delay per call and the median of three runs. Compact previously sent one summary and one inventory request sequentially for every ten IDs. It now combines up to 100 IDs per summary or inventory request and overlaps up to four catalogue transfers per worker. At one start per second, pacing will dominate transfer latency.
 
 The byte comparison uses gzip level 4 per synthetic response. Actual product names, image lists, variant counts, compression, retries and proxy billing can change the savings significantly. Use billed traffic to estimate the monetary savings from the 90% reduction in compact request count.
+
+## Worker and cache settings
+
+Use `python app.py` for multiple workers. The launcher creates one shared clock. Independent launches have separate rate limits. Retries, redirects and proxy calls count toward the configured rate. Use `python app.py --workers 1` to keep repeated requests on one worker.
+
+Stock rows expire after 30 seconds, summaries and full product data after 60 seconds, and review pages after 120 seconds. Setting `ASOS_DISABLE_CACHE=1` disables completed result reuse. Concurrent identical requests can still share a lookup.
+
+`ASOS_STREAM_PAGES=1` stops downloads once the required product datasets are validated. `ASOS_POOL=1` separates page and catalogue connections when using a primary proxy. Both default to on. Use a fixed Webshare slot at `p.webshare.io` and URL-encode special characters in credentials. Leave `ASOS_FALLBACK_PROXY_URL` empty unless you have a separate backup for network failures.
 
 ## Check real traffic
 

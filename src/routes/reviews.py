@@ -2,12 +2,14 @@
 
 from typing import Annotated
 
-from fastapi import APIRouter, Query, Request
+from fastapi import APIRouter, HTTPException, Query, Request
+from fastapi.responses import JSONResponse
 
 from src.schemas import (
+    DEFAULT_REVIEW_LIMIT,
     DEFAULT_REVIEW_SORT,
-    MAX_REVIEW_PAGE,
     PID,
+    ReviewLimit,
     ReviewRequests,
     ReviewSort,
 )
@@ -18,23 +20,35 @@ router = APIRouter()
 
 @router.post("/reviews", responses=BATCH_RESPONSES)
 async def get_product_reviews(request: Request, body: ReviewRequests):
-    """Return one review page per product. Follow each next_offset separately."""
+    """Return a review count or all remaining reviews per product."""
     store = request.app.state.store
     return await run_many(
         body.product_ids,
         "product_id",
         "reviews",
-        lambda pid: store.reviews(pid, body.offset, body.limit, sort=body.sort),
+        lambda pid: store.reviews(pid, body.offset, body.max_reviews, sort=body.sort),
     )
 
 
-@router.get("/{product_id}/reviews")
+@router.get(
+    "/{product_id}/reviews", responses={207: {"description": "Partial reviews"}}
+)
 async def product_reviews(
     request: Request,
     product_id: PID,
-    offset: Annotated[int, Query(ge=0, le=100000)] = 0,
-    limit: Annotated[int, Query(ge=1, le=MAX_REVIEW_PAGE)] = 10,
+    offset: Annotated[int, Query(ge=0)] = 0,
+    max_reviews: ReviewLimit = DEFAULT_REVIEW_LIMIT,
     sort: ReviewSort = DEFAULT_REVIEW_SORT,
+    limit: Annotated[ReviewLimit | None, Query(deprecated=True)] = None,
 ):
-    """Read one page starting at offset. Defaults to ten reviews in ASOS relevance order. A null next_offset means the last page."""
-    return await request.app.state.store.reviews(product_id, offset, limit, sort=sort)
+    """Return reviews from offset in ASOS relevance order by default. Use max_reviews=all for the remaining reviews."""
+    if limit is not None:
+        if "max_reviews" in request.query_params:
+            raise HTTPException(422, "Provide only one of max_reviews and limit")
+        max_reviews = limit
+    data = await request.app.state.store.reviews(
+        product_id, offset, max_reviews, sort=sort
+    )
+    if data.get("error"):
+        return JSONResponse(data, status_code=207)
+    return data

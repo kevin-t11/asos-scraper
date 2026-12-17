@@ -218,7 +218,7 @@ class Products(unittest.IsolatedAsyncioTestCase):
 
     async def test_first_review_failure_preserves_details(self):
         self.store.details = AsyncMock(return_value=({"review_count": 3}, []))
-        self.store.reviews = AsyncMock(side_effect=SourceError("Unavailable"))
+        self.store._review_page = AsyncMock(side_effect=SourceError("Unavailable"))
         data = await self.store.collect("1", "expanded", 3)
         self.assertEqual(data["details"]["review_count"], 3)
         self.assertEqual(data["next_offset"], 0)
@@ -228,7 +228,7 @@ class Products(unittest.IsolatedAsyncioTestCase):
         self.store.details = AsyncMock(
             return_value=({"review_count": 8}, [{"review_id": "1"}])
         )
-        self.store.reviews = AsyncMock(
+        self.store._review_page = AsyncMock(
             return_value={
                 "total": 8,
                 "offset": 1,

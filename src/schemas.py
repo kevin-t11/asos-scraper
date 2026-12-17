@@ -2,7 +2,7 @@
 
 from typing import Annotated, Literal
 
-from pydantic import BaseModel, Field, StringConstraints, field_validator
+from pydantic import AliasChoices, BaseModel, Field, StringConstraints, field_validator
 
 PID = Annotated[str, StringConstraints(pattern=r"^[0-9]{1,12}$")]
 Keyword = Annotated[
@@ -10,6 +10,9 @@ Keyword = Annotated[
 ]
 ReviewSort = Literal["relevance", "recent"]
 DEFAULT_REVIEW_SORT: ReviewSort = "relevance"
+DEFAULT_EXPANDED_REVIEWS = 10
+DEFAULT_REVIEW_LIMIT = 25
+ReviewLimit = Annotated[int, Field(ge=1)] | Literal["all"]
 MAX_REVIEW_PAGE = 100
 MAX_REVIEWS = 500
 
@@ -51,19 +54,18 @@ class DetailRequests(Products):
 
 class ReviewRequests(Products):
     sort: ReviewSort = DEFAULT_REVIEW_SORT
-    limit: int = Field(
-        default=10,
-        ge=1,
-        le=MAX_REVIEW_PAGE,
-        description="Reviews per product on this page",
+    max_reviews: ReviewLimit = Field(
+        validation_alias=AliasChoices("max_reviews", "limit"),
+        default=DEFAULT_REVIEW_LIMIT,
+        description="Positive review count per product or 'all' for every remaining review.",
     )
-    offset: int = Field(default=0, ge=0, le=100000)
+    offset: int = Field(default=0, ge=0)
 
 
 class ExpandedRequests(Products):
     sort: ReviewSort = DEFAULT_REVIEW_SORT
     max_reviews: int = Field(
-        default=MAX_REVIEWS,
+        default=DEFAULT_EXPANDED_REVIEWS,
         ge=1,
         le=MAX_REVIEWS,
         description="Maximum reviews per product",
@@ -74,4 +76,4 @@ class Bulk(Products):
     sort: ReviewSort = DEFAULT_REVIEW_SORT
     product_ids: list[PID] = Field(min_length=2, max_length=20)
     mode: Literal["details", "reviews", "expanded", "enriched"] = "details"
-    max_reviews: int = Field(default=10, ge=1, le=MAX_REVIEWS)
+    max_reviews: int = Field(default=DEFAULT_EXPANDED_REVIEWS, ge=1, le=MAX_REVIEWS)
