@@ -1,9 +1,12 @@
 """Combine full product details and reviews."""
 
+from typing import Annotated
+
 from fastapi import APIRouter, Query, Request
 from fastapi.responses import JSONResponse
 
 from src.schemas import (
+    DEFAULT_EXPANDED_REVIEWS,
     DEFAULT_REVIEW_SORT,
     MAX_REVIEWS,
     PID,
@@ -36,7 +39,7 @@ async def get_expanded_products(request: Request, body: ExpandedRequests):
 async def expanded_product(
     request: Request,
     product_id: PID,
-    max_reviews: int = Query(MAX_REVIEWS, ge=1, le=MAX_REVIEWS),
+    max_reviews: Annotated[int, Query(ge=1, le=MAX_REVIEWS)] = DEFAULT_EXPANDED_REVIEWS,
     sort: ReviewSort = DEFAULT_REVIEW_SORT,
 ):
     """Include reviews with full details. A failed review request retains the details and returns HTTP 207."""

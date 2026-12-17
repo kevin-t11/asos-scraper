@@ -19,10 +19,16 @@ from src.errors import MissingPrice, SourceError
 from src.parsers.product import datasets, product, stock_path
 from src.parsers.reviews import review_page
 from src.parsers.search import search
-from src.schemas import DEFAULT_REVIEW_SORT, MAX_REVIEW_PAGE, ReviewSort
+from src.schemas import (
+    DEFAULT_REVIEW_LIMIT,
+    DEFAULT_REVIEW_SORT,
+    MAX_REVIEW_PAGE,
+    ReviewLimit,
+    ReviewSort,
+)
 from src.sessions.rate_limit import StartBlocked
 
-# Keep up to 1,024 default pages per worker. Larger review pages consume
+# Keep up to 1,024 ten-review pages per worker. Larger review pages consume
 # proportionally more of the same budget. Empty pages still take one slot.
 REVIEW_CACHE_BUDGET = 10240
 REVIEW_SORT = {"recent": "submissiontime:desc", "relevance": "relevancy:a1"}
@@ -248,8 +254,27 @@ class ProductService:
         return result
 
     async def reviews(
-        self, pid, offset, limit=10, *, sort: ReviewSort = DEFAULT_REVIEW_SORT
+        self,
+        pid,
+        offset,
+        limit: ReviewLimit = DEFAULT_REVIEW_LIMIT,
+        *,
+        sort: ReviewSort = DEFAULT_REVIEW_SORT,
     ):
+        """Combine bounded upstream pages while preserving the first page's metadata."""
+        size = MAX_REVIEW_PAGE if limit == "all" else min(limit, MAX_REVIEW_PAGE)
+        first = await self._review_page(pid, offset, size, sort=sort)
+        total = first["total"]
+        stop = total if limit == "all" else min(offset + limit, total)
+        items, next_offset, error = await self._extend_reviews(
+            pid, first["reviews"], offset, stop, total, sort
+        )
+        result = {**first, "reviews": items, "next_offset": next_offset}
+        if error:
+            result["error"] = error
+        return result
+
+    async def _review_page(self, pid, offset, limit, *, sort):
         """Request one review page at an absolute offset."""
         query = urlencode(
             {
@@ -286,7 +311,7 @@ class ProductService:
             total = details["review_count"]
         if total is None or (total and not rows):
             try:
-                first = await self.reviews(
+                first = await self._review_page(
                     pid, 0, min(limit, MAX_REVIEW_PAGE), sort=sort
                 )
             except SourceError as exc:
@@ -301,18 +326,33 @@ class ProductService:
                     "error": exc.message,
                 }
             rows, total = first["reviews"], first["total"]
-        target = min(limit, total)
-        rows = rows[:target]
-        offset = len(rows)
+        items, next_offset, error = await self._extend_reviews(
+            pid, rows, 0, min(limit, total), total, sort
+        )
+        result.update(
+            reviews=items,
+            total_reviews=total,
+            complete=len(items) == total and not error,
+            next_offset=next_offset,
+            error=error,
+        )
+        return result
+
+    async def _extend_reviews(self, pid, rows, start, target, total, sort):
+        """Read up to an absolute stop offset, keeping at most three pages in flight."""
+        rows = rows[: max(0, target - start)]
+        offset = start + len(rows)
         unique = {r["review_id"]: r for r in rows}
-        error = "Duplicate or missing reviews" if len(unique) != offset else None
+        error = "Duplicate or missing reviews" if len(unique) != len(rows) else None
         while offset < target and not error:
             offsets = range(
                 offset, min(offset + 3 * MAX_REVIEW_PAGE, target), MAX_REVIEW_PAGE
             )
             pages = await asyncio.gather(
                 *(
-                    self.reviews(pid, i, min(MAX_REVIEW_PAGE, target - i), sort=sort)
+                    self._review_page(
+                        pid, i, min(MAX_REVIEW_PAGE, target - i), sort=sort
+                    )
                     for i in offsets
                 ),
                 return_exceptions=True,
@@ -329,18 +369,10 @@ class ProductService:
                 page_rows = pg["reviews"][: target - offset]
                 unique.update((r["review_id"], r) for r in page_rows)
                 offset += len(page_rows)
-                if len(unique) != offset:
+                if len(unique) != offset - start:
                     error = "Duplicate or missing reviews"
                     break
-        items = list(unique.values())
-        result.update(
-            reviews=items,
-            total_reviews=total,
-            complete=len(items) == total and not error,
-            next_offset=offset if offset < total else None,
-            error=error,
-        )
-        return result
+        return list(unique.values()), offset if offset < total else None, error
 
     async def summaries(self, ids):
         cards = await self.catalogue.read("summary", ids)

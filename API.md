@@ -12,8 +12,8 @@ Use **search** to discover product IDs, **details** to check price and availabil
 | POST | `/asos/v1/product/search` | 1–20 `keywords`, optional `page` | [One page per keyword](#search) |
 | GET | `/asos/v1/product/{product_id}/details` | One ID in the path | [Full details](#details) |
 | POST | `/asos/v1/product/details` | 1 or more `product_ids`, optional `view`, `country`, `currency` | [Full, compact or stock-only details per ID](#details) |
-| GET | `/asos/v1/product/{product_id}/reviews` | One ID, optional `offset`, `limit` and `sort` | [One review page](#reviews) |
-| POST | `/asos/v1/product/reviews` | 1–20 `product_ids`, optional `offset`, `limit` and `sort` | [One review page per ID](#reviews) |
+| GET | `/asos/v1/product/{product_id}/reviews` | One ID, optional `offset`, `max_reviews` and `sort` | [Reviews for one product](#reviews) |
+| POST | `/asos/v1/product/reviews` | 1–20 `product_ids`, optional `offset`, `max_reviews` and `sort` | [Reviews per ID](#reviews) |
 | GET | `/asos/v1/product/{product_id}/expanded` | One ID, optional `max_reviews` and `sort` | [Full details with reviews](#expanded) |
 | POST | `/asos/v1/product/expanded` | 1–20 `product_ids`, optional `max_reviews` and `sort` | [Full details with reviews per ID](#expanded) |
 
@@ -145,7 +145,7 @@ For large arrays, full lookups resolve URLs in groups of up to 100 and then fetc
 
 When ASOS lists a size without a stock flag, full details include `missing_inventory_variant_ids` with the affected IDs. An unknown `in_stock` value is `null`. Only `false` means sold out. Compact and stock contain only variants supplied by the inventory endpoint.
 
-Full details also expose `product_type`, `gender`, `fit`, `country_of_manufacture`, `brand_description`, `size_and_fit`, `care`, `size_guide`, `media`, `categories`, `rating_distribution`, `sub_ratings` and `review_summary`. Optional values may be `null`. Use [expanded](#expanded) for individual review text.
+Full details also expose `product_type`, `gender`, `fit`, `country_of_manufacture`, `brand_description`, `size_and_fit`, `care`, `size_guide`, `media`, `categories`, `rating_distribution`, `sub_ratings` and `review_summary`. Optional values may be `null`. Full details return rating statistics and the review summary only. Use [expanded](#expanded) for individual reviews alongside product details.
 
 **Example compact POST response**
 
@@ -183,15 +183,17 @@ Full details also expose `product_type`, `gender`, `fit`, `country_of_manufactur
 
 ## Reviews
 
-Request a page of customer reviews without downloading product details. The default page size is 10. Set `limit` to 1–100 per product. The `offset` is the number of reviews to skip, defaults to 0 and accepts 0–100,000. POST accepts 1–20 IDs and applies the same settings to each product.
+Request customer reviews without downloading product details. GET and POST default to **25 reviews per product**. Set `max_reviews` to any positive integer or use `max_reviews=all` (JSON `"max_reviews":"all"`) to fetch all remaining reviews. The older `limit` parameter still works as an alias. Supply only one of the two. The optional `offset` skips that many reviews and defaults to 0. POST accepts 1–20 IDs and applies the same settings to each product.
+
+Each upstream request fetches at most 100 reviews. The API combines pages into one response, with up to three follow-up requests in flight per product. Large requests take longer and use more memory. For large exports, use `max_reviews=100` and follow `next_offset` to save results incrementally. If a later page fails or the listing changes, check `error` and resume at `next_offset` when available.
 
 Omit `sort` or use `sort=relevance` for the default ASOS ranking. Set `sort=recent` for newest submissions first. The storefront orders the entire listing before applying the offset and limit. Keep the same sort when following `next_offset`. New reviews can shift offsets between calls, so deduplicate by `review_id` during long exports.
 
 ```sh
-curl --compressed "$BASE/202915566/reviews?offset=0&limit=100"
+curl --compressed "$BASE/202915566/reviews?offset=0&max_reviews=150"
 
 curl --compressed "$BASE/reviews" -H 'Content-Type: application/json' \
-  -d '{"product_ids":["202915566","209751496"],"offset":0,"limit":25,"sort":"recent"}'
+  -d '{"product_ids":["202915566","209751496"],"offset":0,"max_reviews":25,"sort":"recent"}'
 ```
 
 **Example GET response** · Optional review fields may be null.
@@ -249,7 +251,7 @@ Follow each product’s `next_offset` until it is `null`. For example, if a page
 
 ## Expanded
 
-Returns full details plus individual reviews. The default is ASOS relevance order. Set `sort=recent` for newest first. Recent sorting fetches reviews from the reviews endpoint because the page preview uses relevance order. `max_reviews` limits the number of reviews **per product**. It accepts 1–500 and defaults to 500. POST accepts 1–20 IDs. Set a smaller limit when you only need a sample.
+Returns full details plus individual reviews. The default is ASOS relevance order. Set `sort=recent` for newest first. Recent sorting fetches reviews from the reviews endpoint because the page preview uses relevance order. `max_reviews` limits the number of reviews **per product**. It accepts 1–500 and defaults to **10** for GET and POST. POST accepts 1–20 IDs. Use [reviews](#reviews) for more than 500 reviews.
 
 ```sh
 curl --compressed "$BASE/211638467/expanded?max_reviews=1"
@@ -285,7 +287,7 @@ Here the request succeeded and stopped at `max_reviews=1`. To continue without f
 Every POST returns `mode`, `succeeded`, `failed` and `items` after the request passes validation. Items follow input order. The service fetches duplicate inputs once and repeats their results. For example, `[12,13,12]` produces three items and the counts include both occurrences of `12`.
 
 - Search items identify the input with `keyword`. All other operations use `product_id`.
-- When `ok` is true, read `data`. When it is false, check `status` and `error`. Partial expanded results retain `data` and put the error in `data.error`.
+- When `ok` is true, read `data`. When it is false, check `status` and `error`. Partial reviews and expanded results retain `data` and put the error in `data.error`.
 - A batch with both successes and failures returns HTTP 207. A batch with no successful items returns HTTP 502. Inspect the items in either case.
 
 **Example HTTP 207** · One product has no reviews and the other could not be found.
@@ -314,7 +316,7 @@ Every POST returns `mode`, `succeeded`, `failed` and `items` after the request p
 | HTTP status | Meaning | What to do |
 | --- | --- | --- |
 | 200 | Successful lookup or all batch items succeeded | For expanded responses, check `complete` if you need every review. |
-| 207 | Mixed batch or partial expanded GET | Keep successful data and inspect errors. |
+| 207 | Mixed batch or partial reviews or expanded GET | Keep successful data and inspect errors. |
 | 404 | Resource missing | Verify the product ID. POST records this status on the item. |
 | 422 | Invalid request | Read `detail[].loc` and `detail[].msg`. Fix the request before resending. |
 | 502 | Invalid upstream data, transport error or all batch items failed | Inspect `error` or each failed item. |

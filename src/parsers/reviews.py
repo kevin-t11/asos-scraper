@@ -1,6 +1,7 @@
 """Normalize customer reviews and validate review pages."""
 
 from src.errors import SourceError
+from src.schemas import DEFAULT_REVIEW_LIMIT
 
 
 def review(item, pid):
@@ -46,7 +47,7 @@ def review_statistics(data, pid):
     }
 
 
-def review_page(data, pid, offset, limit=10):
+def review_page(data, pid, offset, limit=DEFAULT_REVIEW_LIMIT):
     """Verify the result count and product ownership before computing the next offset."""
     total = data["totalResults"]
     items = [review(r, pid) for r in data["results"]]
