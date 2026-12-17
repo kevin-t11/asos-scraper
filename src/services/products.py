@@ -12,16 +12,24 @@ from urllib.parse import urlencode, urlsplit
 from curl_cffi import CurlECode
 from curl_cffi.requests.exceptions import ConnectionError, RequestException, Timeout
 
-from src.asos.catalogue import CatalogueRows, compact_product, fetch_batch
+from src.asos.catalogue import CatalogueRows, compact_product
 from src.asos.transport import Transport
-from src.config import BASE, COMPACT_BATCH_SIZE
+from src.config import BASE
 from src.errors import MissingPrice, SourceError
-from src.parsers.product import product, stock_path
+from src.parsers.product import datasets, product, stock_path
 from src.parsers.reviews import review_page
 from src.parsers.search import search
 from src.sessions.rate_limit import StartBlocked
 
 TRANSIENT_STATUS = {500, 502, 503, 504}
+FORMAT_ERRORS = (
+    KeyError,
+    AttributeError,
+    ValueError,
+    TypeError,
+    IndexError,
+    RecursionError,
+)
 
 
 class ProductService:
@@ -134,7 +142,7 @@ class ProductService:
             value = parser(r)
             if isawaitable(value):
                 value = await value
-        except (KeyError, AttributeError, ValueError, TypeError, IndexError) as exc:
+        except FORMAT_ERRORS as exc:
             raise SourceError("Unexpected ASOS response format") from exc
         if not ttl or not self.cache_enabled:
             return value
@@ -155,7 +163,10 @@ class ProductService:
     @staticmethod
     def canonical(pid, url):
         """Only accept storefront paths that end with the requested ID."""
-        parsed = urlsplit(url)
+        try:
+            parsed = urlsplit(url)
+        except ValueError:
+            return None
         if parsed.netloc == "www.asos.com" and re.fullmatch(
             r"/[a-zA-Z0-9/_%-]+/prd/" + re.escape(pid), parsed.path
         ):
@@ -177,16 +188,29 @@ class ProductService:
         path = resolved or self.paths.get(pid, short)
 
         async def parse(r):
-            html = r.text
+            values = getattr(r, "pdp_values", None)
+            if values is None:
+                values = datasets(r.text)
             try:
-                return product(html, pid, r.url)
+                result = product(values, pid, r.url)
             except MissingPrice:
-                target = stock_path(html, pid)
+                target = stock_path(r.text, pid)
                 if not target:
                     raise
                 self.stats["stock_fallbacks"] += 1
-                rows = await self.get(target, lambda res: json.loads(res.content), 15)
-                return product(html, pid, r.url, stock_rows=rows)
+                try:
+                    rows = await self.get(
+                        target, lambda res: json.loads(res.content), 15
+                    )
+                except SourceError as exc:
+                    if exc.status == 404:
+                        raise MissingPrice() from exc
+                    raise
+                result = product(values, pid, r.url, stock_rows=rows)
+            missing = result[0].get("missing_inventory_variant_ids")
+            if missing:
+                self.stats["missing_inventory_variants"] += len(missing)
+            return result
 
         try:
             result = await self.get(path, parse, 60, key=short)
@@ -224,17 +248,30 @@ class ProductService:
         rows = []
         total = None
         if mode == "expanded":
-            details, rows = await self.details(pid)
+            details, rows = await self.details(pid, resolved)
             result["details"] = details
             total = details["review_count"]
         if total is None or (total and not rows):
-            first = await self.reviews(pid, 0)
+            try:
+                first = await self.reviews(pid, 0)
+            except SourceError as exc:
+                if mode != "expanded":
+                    raise
+                return {
+                    **result,
+                    "reviews": rows[:limit],
+                    "total_reviews": total,
+                    "complete": False,
+                    "next_offset": len(rows[:limit]),
+                    "error": exc.message,
+                }
             rows, total = first["reviews"], first["total"]
         target = min(limit, total)
+        rows = rows[:target]
         offset = len(rows)
         unique = {r["review_id"]: r for r in rows}
-        error = None
-        while offset < target:
+        error = "Duplicate or missing reviews" if len(unique) != offset else None
+        while offset < target and not error:
             offsets = range(offset, min(offset + 30, target), 10)
             pages = await asyncio.gather(
                 *(self.reviews(pid, i) for i in offsets), return_exceptions=True
@@ -248,59 +285,82 @@ class ProductService:
                 if pg["offset"] != offset or pg["total"] != total or not pg["reviews"]:
                     error = "Review listing changed during pagination"
                     break
-                unique.update((r["review_id"], r) for r in pg["reviews"])
-                offset += len(pg["reviews"])
-            if error:
-                break
-        items = list(unique.values())[:target]
-        if len(items) < target and not error:
-            error = "Duplicate or missing reviews"
+                page_rows = pg["reviews"][: target - offset]
+                unique.update((r["review_id"], r) for r in page_rows)
+                offset += len(page_rows)
+                if len(unique) != offset:
+                    error = "Duplicate or missing reviews"
+                    break
+        items = list(unique.values())
         result.update(
             reviews=items,
             total_reviews=total,
             complete=len(items) == total and not error,
-            next_offset=len(items) if len(items) < total else None,
+            next_offset=offset if offset < total else None,
             error=error,
         )
         return result
 
-    async def prepare_compact(self, ids):
-        """Join catalogue and stock rows by ID, isolating failures to their group."""
-        unique = list(dict.fromkeys(ids))
-        cards, stock, errors = {}, {}, {}
-        for start in range(0, len(unique), COMPACT_BATCH_SIZE):
-            batch = unique[start : start + COMPACT_BATCH_SIZE]
-            try:
-                products, inventory = await fetch_batch(self, batch, need_stock=True)
-                cards.update(products)
-                stock.update(inventory)
-            except SourceError as exc:
-                errors.update(dict.fromkeys(batch, exc))
+    async def summaries(self, ids):
+        cards = await self.catalogue.read("summary", ids)
+        for pid, row in cards.items():
+            if isinstance(row, dict) and isinstance(row.get("pdpUrl"), str):
+                self.remember(pid, row["pdpUrl"])
+        return cards
+
+    async def prepare_compact(self, ids, *, stock_only=False):
+        """Skip inventory for missing summaries and isolate errors to their IDs."""
+        cards = {} if stock_only else await self.summaries(ids)
+        matched = (
+            ids
+            if stock_only
+            else [
+                pid
+                for pid, card in cards.items()
+                if isinstance(card, dict) and card.get("name")
+            ]
+        )
+        stock = await self.catalogue.read("stock", matched)
 
         async def lookup(pid):
-            if pid in errors:
-                raise errors[pid]
-            return compact_product(pid, cards.get(pid), stock.get(pid))
+            card, row = cards.get(pid), stock.get(pid)
+            for value in (card, row):
+                if isinstance(value, SourceError):
+                    raise SourceError(value.message, value.status)
+            if stock_only:
+                if row is None:
+                    raise SourceError("No matching inventory for this product")
+                return row
+            try:
+                return compact_product(pid, card, row)
+            except FORMAT_ERRORS as exc:
+                self.catalogue.cache.pop(("summary", pid), None)
+                raise SourceError("Unexpected catalogue row format") from exc
 
         return lookup
 
-    async def prepare_full(self, group):
-        """Resolve paths for this group even when the per-worker cache is off."""
-        paths = {}
+    async def resolve_paths(self, group):
+        """Resolve cold IDs once even when the per-worker cache is off."""
+        now = time.monotonic()
         unknown = [
             pid
-            for pid in group
-            if pid not in self.paths and "/prd/" + pid not in self.cache
+            for pid in dict.fromkeys(group)
+            if pid not in self.paths
+            and "/prd/" + pid not in self.pending
+            and self.cache.get("/prd/" + pid, (0,))[0] <= now
         ]
-        if len(unknown) >= 3:
-            try:
-                cards, _ = await fetch_batch(self, unknown, need_stock=False)
-                for pid, row in cards.items():
-                    if isinstance(row.get("pdpUrl"), str):
-                        paths[pid] = self.canonical(pid, row["pdpUrl"])
-            except SourceError:
-                # Unresolved products can still use their short URL through the same gate.
-                pass
+        if len(unknown) < 3:
+            return {}
+        # Missing summaries and catalogue failures can use the short URL.
+        cards = await self.summaries(unknown)
+        return {
+            pid: self.canonical(pid, row["pdpUrl"])
+            for pid, row in cards.items()
+            if isinstance(row, dict) and isinstance(row.get("pdpUrl"), str)
+        }
+
+    async def prepare_full(self, group):
+        paths = await self.resolve_paths(group)
 
         async def lookup(pid):
             details = await self.collect(pid, "details", 0, resolved=paths.get(pid))

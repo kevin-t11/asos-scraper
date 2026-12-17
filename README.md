@@ -1,6 +1,6 @@
 # ASOS UK product API
 
-Search the UK storefront, fetch full or compact product details, and read reviews in GBP. Python and FastAPI serve both individual lookups and ordered batches. Runs without a database, browser or JavaScript runtime.
+Search the UK storefront, fetch full details, compact records or stock updates, and read reviews in GBP. Python and FastAPI serve both individual lookups and ordered batches. Runs without a database, browser or JavaScript runtime.
 
 [Endpoint reference](API.md) · [Interactive docs](http://127.0.0.1:8000/docs) · [OpenAPI JSON](http://127.0.0.1:8000/openapi.json)
 
@@ -24,6 +24,24 @@ curl --compressed http://127.0.0.1:8000/asos/v1/product/details \
 ```
 
 The app has no built-in authentication. Keep it on loopback or behind an authenticated gateway.
+
+## Reducing request cost
+
+Use [the smallest view that contains the fields you need](API.md#choosing-a-view). Search already includes the listed price. For known IDs, group them in one POST to `/asos/v1/product/details`.
+
+| Need | View | Expected starts for 100 cold, matched IDs |
+| --- | --- | --- |
+| Prices, availability and variant IDs | `stock` | 1 inventory call |
+| Also names, brands, images and product URLs | `compact` | 1 summary call and 1 inventory call |
+| Also sizes, descriptions and ratings | `full` | 1 summary call and 100 product pages |
+
+These estimates assume complete responses, fresh URLs and no redirects or retries. For review samples, set `max_reviews` explicitly on expanded requests. The default of 500 can require up to 50 ten-review calls per product when no reviews are embedded.
+
+If your freshness requirements allow, use `ASOS_DISABLE_CACHE=0`. Stock rows are reusable for 30 seconds, summaries and full details for 60 seconds, and review pages for 120 seconds. A single worker gives repeated requests the best chance of hitting the same cache. All workers already share the same start budget.
+
+For large jobs, split inputs into manageable batches and retry only failed IDs after resolving the cause. The service buffers the entire ordered response. Apply request size limits and timeouts at the gateway appropriate to the chosen view and upstream rate.
+
+[Live and offline benchmarks and operating notes](PERFORMANCE.md)
 
 ## Configuration
 

@@ -17,9 +17,10 @@ async def bulk_products(request: Request, body: Bulk):
     """Support the older mixed-mode batch request."""
     mode = "expanded" if body.mode == "enriched" else body.mode
     store = request.app.state.store
+    paths = await store.resolve_paths(body.product_ids) if mode != "reviews" else {}
     return await run_many(
         body.product_ids,
         "product_id",
         body.mode,
-        lambda pid: store.collect(pid, mode, body.max_reviews),
+        lambda pid: store.collect(pid, mode, body.max_reviews, resolved=paths.get(pid)),
     )

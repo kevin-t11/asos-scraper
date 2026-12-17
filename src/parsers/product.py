@@ -10,15 +10,20 @@ from src.errors import MissingPrice, SourceError
 from src.parsers.reviews import review
 
 DECODER = json.JSONDecoder()
+FIELDS = (
+    "product",
+    "stockPriceResponse",
+    "ratings",
+    "breadcrumbsData",
+    "productDescription",
+)
+ASSIGNMENT = re.compile(
+    r"window\.asos\.pdp\.config\.(" + "|".join(FIELDS) + r")\s*=\s*"
+)
 
 
-def state(html, key, default=None):
-    """Decode the last assignment for a field, skipping earlier placeholders."""
-    marker = "window.asos.pdp.config." + key + " = "
-    pos = html.rfind(marker)
-    if pos < 0:
-        return default
-    start = pos + len(marker)
+def decode_state(html, start):
+    """Decode an assignment without executing page scripts."""
     if html[start : start + 1] == "'":
         # Decode the surrounding JavaScript string before parsing its JSON.
         start += 1
@@ -31,6 +36,34 @@ def state(html, key, default=None):
     return DECODER.raw_decode(html, start)[0]
 
 
+def datasets(html):
+    """Read the last assignment of each field, skipping earlier placeholders."""
+    starts = {m[1]: m.end() for m in ASSIGNMENT.finditer(html)}
+    values = {}
+    for key, start in starts.items():
+        try:
+            values[key] = decode_state(html, start)
+        except json.JSONDecodeError:
+            if key != "stockPriceResponse":
+                raise
+            # Preserve the versioned inventory fallback on malformed stock.
+    return values
+
+
+def matching_stock(rows, pid):
+    """Find the requested product even when the page contains related products."""
+    if isinstance(rows, list):
+        return next(
+            (
+                row
+                for row in rows
+                if isinstance(row, dict) and str(row.get("productId")) == pid
+            ),
+            None,
+        )
+    return None
+
+
 def plain(value):
     """Extract plain text from an optional HTML fragment."""
     if not value:
@@ -41,7 +74,7 @@ def plain(value):
 def stock_path(html, pid):
     """Build the fixed UK stock path from a matching product ID and validated version."""
     m = re.search(
-        r"stockPriceApiUrl = '(/api/product/catalogue/v4/stockprice[?][^']+)'", html
+        r"stockPriceApiUrl\s*=\s*'(/api/product/catalogue/v4/stockprice[?][^']+)'", html
     )
     if not m:
         return None
@@ -55,20 +88,16 @@ def stock_path(html, pid):
     return f"/api/product/catalogue/v4/stockprice?productIds={pid}&store=COM&currency=GBP&keyStoreDataversion={version}&country=GB"
 
 
-def product(html, pid, url, stock_rows=None):
+def product(values, pid, url, stock_rows=None):
     """Join page attributes and stock by variant ID. Return details and embedded reviews."""
-    p = state(html, "product")
+    if isinstance(values, str):
+        values = datasets(values)
+    p = values.get("product")
     if not p or str(p["id"]) != pid or not p.get("name"):
         raise SourceError("Missing or mismatched product")
     if stock_rows is None:
-        try:
-            stock_rows = state(html, "stockPriceResponse", []) or []
-        except json.JSONDecodeError as exc:
-            raise MissingPrice() from exc
-    stock = next(
-        (row for row in stock_rows if str(row["productId"]) == pid),
-        None,
-    )
+        stock_rows = values.get("stockPriceResponse")
+    stock = matching_stock(stock_rows, pid)
     if (
         not stock
         or ((stock.get("productPrice") or {}).get("current") or {}).get("value") is None
@@ -77,10 +106,10 @@ def product(html, pid, url, stock_rows=None):
     price = stock["productPrice"]
     if price.get("currency") != "GBP" or not isinstance(stock.get("isInStock"), bool):
         raise SourceError("Incomplete UK price or stock")
-    inventory = {v["id"]: v for v in stock["variants"]}
+    inventory = {str(v["id"]): v for v in stock["variants"]}
     variants = []
     for v in p["variants"]:
-        inv = inventory.get(v["variantId"], {})
+        inv = inventory.get(str(v["variantId"]), {})
         variants.append(
             {
                 "variant_id": str(v["variantId"]),
@@ -94,8 +123,11 @@ def product(html, pid, url, stock_rows=None):
                 "price": inv.get("price"),
             }
         )
-    ratings = state(html, "ratings") or {}
-    desc = state(html, "productDescription") or {}
+    ratings = values.get("ratings") or {}
+    desc = values.get("productDescription") or {}
+    count = ratings.get("totalReviewCount")
+    if type(count) is not int or count < 0:
+        count = None
     details = {
         "product_id": pid,
         "product_code": str(p["productCode"]),
@@ -115,7 +147,7 @@ def product(html, pid, url, stock_rows=None):
         "size_guide": p.get("sizeGuide"),
         "images": p.get("images"),
         "media": p.get("media"),
-        "categories": state(html, "breadcrumbsData"),
+        "categories": values.get("breadcrumbsData"),
         "price": price["current"]["value"],
         "currency": price["currency"],
         "previous_price": (price.get("previous") or {}).get("value"),
@@ -123,9 +155,14 @@ def product(html, pid, url, stock_rows=None):
         "in_stock": stock["isInStock"],
         "variants": variants,
         "average_rating": ratings.get("averageOverallRating"),
-        "review_count": ratings.get("totalReviewCount"),
+        "review_count": count,
         "rating_distribution": ratings.get("ratingDistribution"),
         "sub_ratings": ratings.get("subRatings"),
         "review_summary": ratings.get("reviewsSummary"),
     }
+    # A listed size can be absent from both embedded and catalogue inventory.
+    # Preserve its SKU and size, and distinguish unknown stock from sold out.
+    missing = [v["variant_id"] for v in variants if v["in_stock"] is None]
+    if missing:
+        details["missing_inventory_variant_ids"] = missing
     return details, [review(r, pid) for r in ratings.get("reviews") or []]

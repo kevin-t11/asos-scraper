@@ -13,11 +13,14 @@ router = APIRouter()
 async def get_expanded_products(request: Request, body: ExpandedRequests):
     """Return details plus up to max_reviews reviews per product."""
     store = request.app.state.store
+    paths = await store.resolve_paths(body.product_ids)
     return await run_many(
         body.product_ids,
         "product_id",
         "expanded",
-        lambda pid: store.collect(pid, "expanded", body.max_reviews),
+        lambda pid: store.collect(
+            pid, "expanded", body.max_reviews, resolved=paths.get(pid)
+        ),
     )
 
 
@@ -29,6 +32,6 @@ async def expanded_product(
     product_id: PID,
     max_reviews: int = Query(MAX_REVIEWS, ge=1, le=MAX_REVIEWS),
 ):
-    """Include reviews with full details. A failed later page returns partial data and HTTP 207."""
+    """Include reviews with full details. A failed review request retains the details and returns HTTP 207."""
     data = await request.app.state.store.collect(product_id, "expanded", max_reviews)
     return JSONResponse(data, status_code=207 if data["error"] else 200)

@@ -1,23 +1,15 @@
 """Receive the HTML through the complete script carrying the five PDP datasets."""
 
+import re
 from urllib.parse import urlsplit
 
 from curl_cffi import CurlECode
 from curl_cffi.curl import CURL_WRITEFUNC_ERROR
 from curl_cffi.requests.exceptions import RequestException
 
-from src.parsers.product import state
+from src.parsers.product import ASSIGNMENT, FIELDS, datasets, matching_stock
 
-MARKERS = tuple(
-    b"window.asos.pdp.config." + key + b" = "
-    for key in (
-        b"stockPriceResponse",
-        b"product",
-        b"ratings",
-        b"breadcrumbsData",
-        b"productDescription",
-    )
-)
+MARKERS = re.compile(ASSIGNMENT.pattern.encode("ascii"))
 END = b"</script>"
 
 
@@ -28,33 +20,41 @@ class ProductBuffer:
         self.pid = pid
         self.data = bytearray()
         self.complete = False
+        self.checked = 0
+        self.seen = set()
+        self.values = None
 
     def ready(self, end):
         """Require all five datasets and verify that the product matches the URL."""
-        if any(self.data.rfind(m, 0, end) < 0 for m in reversed(MARKERS)):
+        # Only scan newly closed scripts. The page may contain many unrelated scripts.
+        found = {m[1] for m in MARKERS.finditer(self.data, self.checked, end)}
+        self.checked = end + len(END)
+        self.seen.update(found)
+        if not found or len(self.seen) < len(FIELDS):
             return False
-        # The initial product assignment on some pages contains only an ID.
-        # Never stop on that placeholder or on an incomplete script.
         try:
-            text = self.data[:end].decode("utf-8")
-            row = state(text, "product")
-            return (
-                isinstance(row, dict)
-                and str(row.get("id")) == self.pid
-                and bool(row.get("name"))
+            values = datasets(self.data[:end].decode("utf-8"))
+            row = values["product"]
+            stock = matching_stock(values.get("stockPriceResponse"), self.pid)
+            if (
+                str(row["id"]) == self.pid
+                and row.get("name")
+                and row.get("productCode") is not None
                 and isinstance(row.get("variants"), list)
-                and all(
-                    state(text, key) is not None
-                    for key in (
-                        "productDescription",
-                        "stockPriceResponse",
-                        "breadcrumbsData",
-                        "ratings",
-                    )
-                )
-            )
-        except (ValueError, RecursionError):
-            return False
+                and isinstance(values["productDescription"], dict)
+                and values["breadcrumbsData"] is not None
+                and isinstance(values["ratings"], dict)
+                and stock is not None
+                and stock["productPrice"]["current"]["value"] is not None
+                and stock["productPrice"]["currency"] == "GBP"
+                and isinstance(stock.get("isInStock"), bool)
+                and isinstance(stock.get("variants"), list)
+            ):
+                self.values = values
+                return True
+        except (KeyError, TypeError, AttributeError, ValueError, RecursionError):
+            pass
+        return False
 
     def write(self, chunk):
         """Stop curl at a complete script boundary, including tags split across chunks."""
@@ -82,8 +82,15 @@ async def request_document(session, url, **kwargs):
             and exc.code == CurlECode.WRITE_ERROR
             and exc.response is not None
         ):
+            # With a content callback curl does not populate a failed response's
+            # body. Keep the prefix for the transport's denial-page check.
+            if exc.response is not None and buf.data:
+                exc.response.content = bytes(buf.data[:4096])
             raise
         response = exc.response
+    if buf.complete:
+        # Reuse validated JSON in the product parser instead of decoding it twice.
+        response.pdp_values = buf.values
     if buf.data:
         response.content = bytes(buf.data)
     return response, buf.complete

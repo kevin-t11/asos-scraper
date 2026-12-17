@@ -40,9 +40,9 @@ class DetailRequests(Products):
     )
     country: Literal["GB"] = "GB"
     currency: Literal["GBP"] = "GBP"
-    view: Literal["full", "compact"] = Field(
+    view: Literal["full", "compact", "stock"] = Field(
         default="full",
-        description="Full page fields or compact with price and inventory.",
+        description="Full page fields, compact product data, or just price and inventory.",
     )
 
 
